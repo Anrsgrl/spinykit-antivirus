@@ -208,7 +208,7 @@
       <a id="upd" title="Download the latest signatures">Updates <small id="updTag">–</small></a>
       <a class="soon">Pro <small>soon</small></a>
     </nav>
-    <div class="local" id="rtBadge" title="Downloads and Desktop are checked as files arrive, while this app is open"><span class="dot"></span><span id="rtText">real-time on</span></div>
+    <div class="local" id="rtBadge" title="While this app is open: new files in Downloads, Desktop, Startup, Temp and AppData are checked as they arrive, new programs as they start, and decoy documents guard against ransomware"><span class="dot"></span><span id="rtText">real-time on</span></div>
   </div>
 </header>
 
@@ -377,6 +377,24 @@
     $('rtText').textContent = on ? 'real-time on' : 'real-time off';
   }
 
+  // Memory, registry, hosts-file and certificate findings are not a file Quarantine/Ignore could act on, and a bad
+  // command line is the fault of its caller, not of the host program (often powershell.exe or cmd.exe).
+  const isFile = (name, path) => !/^(HK(CU|LM)\\|Certificate )| line \d+$/.test(path)
+    && !/^(Memory |Injected code|Module changed|Program file deleted)/.test(name) && !name.includes('(command line: ');
+
+  // A log row for a finding, with Quarantine / Ignore when they can work.
+  function findingRow(kind, name, path, tag) {
+    const row = log(kind === 'threat' ? 'bad' : 'warn', tag, `${name} · ${path}`);
+    if (isFile(name, path)) {
+      row.classList.add('act');
+      row.insertAdjacentHTML('beforeend', '<span class="acts"><button class="q">Quarantine</button><button class="i">Ignore</button></span>');
+      row.querySelector('.q').onclick = () => act(path, name, 'q');
+      row.querySelector('.i').onclick = () => act(path, name, 'i');
+    }
+    found.push({ kind, name, path, row, done: !isFile(name, path) });
+    return row;
+  }
+
   // Called from the engine.
   window.ui = {
     progress(n, path) { countTo($('files'), n); $('now').textContent = path; },
@@ -384,12 +402,7 @@
       if (kind === 'info') return log('warn', '[info]', `${name} · ${path}`);
       if (kind === 'threat') { countTo($('threats'), ++threats); $('threatCard').classList.add('bad'); }
       else { countTo($('susp'), ++susp); $('suspCard').classList.add('warn'); }
-      const row = log(kind === 'threat' ? 'bad' : 'warn', kind === 'threat' ? '[threat]' : '[susp]', `${name} · ${path}`);
-      row.classList.add('act');
-      row.insertAdjacentHTML('beforeend', '<span class="acts"><button class="q">Quarantine</button><button class="i">Ignore</button></span>');
-      row.querySelector('.q').onclick = () => act(path, name, 'q');
-      row.querySelector('.i').onclick = () => act(path, name, 'i');
-      found.push({ kind, name, path, row });
+      findingRow(kind, name, path, kind === 'threat' ? '[threat]' : '[susp]');
     },
     done(n, error) {
       ui.progress(n, '');
@@ -409,9 +422,9 @@
       else log('ok', '[ ok ]', `Signatures updated · ${(info.hashes + (info.clam || 0)).toLocaleString()} signatures · ${(info.rules + (info.deep || 0)).toLocaleString()} rules (${info.release})`);
     },
     realtime(findings) {
+      for (const [kind, name, path] of findings) findingRow(kind, name, path, '[live]');
       const [kind, name, path] = findings[0];
       const file = path.split(' > ')[0];
-      log(kind === 'threat' ? 'bad' : 'warn', '[live]', `${name} · ${path}`);
       const title = name.startsWith('Ransomware') ? 'Possible <em>ransomware</em> at work'
         : kind === 'threat' ? 'New file is <em>malware</em>' : 'New file looks <em>suspicious</em>';
       toast(title, `${name} · ${file}`, [
