@@ -73,7 +73,8 @@ pub fn pids() -> Vec<u32> {
 pub fn running_programs() -> BTreeMap<PathBuf, Vec<u32>> {
     let mut out: BTreeMap<PathBuf, Vec<u32>> = BTreeMap::new();
     for pid in pids() {
-        if let Some(p) = image(pid).filter(|p| p.is_file()) {
+        // absolute: drops "Registry", "MemCompression"; a path that no longer exists is kept (deleted while running)
+        if let Some(p) = image(pid).filter(|p| p.is_absolute()) {
             out.entry(p).or_default().push(pid);
         }
     }
@@ -182,8 +183,10 @@ pub fn lockers(path: &Path) -> Vec<(u32, String)> {
     }).collect()
 }
 
-/// Calls `each` with the committed, readable memory regions of a process (up to `budget` bytes in all).
-pub fn read_memory(pid: u32, budget: usize, mut each: impl FnMut(&[u8]) -> bool) {
+/// Calls `each(bytes, suspicious)` with the committed, readable memory regions of a process (up to `budget` bytes
+/// in all, regions over 64 MB skipped). Suspicious: executable memory that no file on disk backs, or writable and
+/// executable memory: where injected, unpacked or fileless code lives. With `only_suspicious` the rest is skipped.
+pub fn read_memory(pid: u32, budget: usize, only_suspicious: bool, mut each: impl FnMut(&[u8], bool) -> bool) {
     let Some(h) = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) else { return };
     let (mut addr, mut left, mut buf) = (0usize, budget, Vec::new());
     loop {
@@ -193,12 +196,14 @@ pub fn read_memory(pid: u32, budget: usize, mut each: impl FnMut(&[u8]) -> bool)
         }
         let size = mbi.RegionSize;
         let readable = mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && mbi.Protect != 0;
-        if readable && size <= 64 << 20 && size <= left {
+        let exec = mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+        let suspicious = exec && (mbi.Type != MEM_IMAGE || mbi.Protect & PAGE_EXECUTE_READWRITE != 0);
+        if readable && (suspicious || !only_suspicious) && size <= 64 << 20 && size <= left {
             buf.resize(size, 0);
             let mut got = 0usize;
             if unsafe { ReadProcessMemory(h.0, mbi.BaseAddress, buf.as_mut_ptr() as *mut c_void, size, &mut got) } != 0 && got > 0 {
                 left -= got;
-                if !each(&buf[..got]) {
+                if !each(&buf[..got], suspicious) {
                     return;
                 }
             }
@@ -208,6 +213,55 @@ pub fn read_memory(pid: u32, budget: usize, mut each: impl FnMut(&[u8]) -> bool)
             return;
         }
     }
+}
+
+/// Loaded modules whose PE headers in memory differ from the file on disk (process hollowing, module stomping).
+/// The loader rewrites ImageBase when it relocates a module, so that field is not compared.
+pub fn tampered_modules(pid: u32) -> Vec<PathBuf> {
+    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModulesEx, K32GetModuleFileNameExW, LIST_MODULES_ALL};
+    use std::io::Read;
+    let Some(h) = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) else { return vec![] };
+    let mut mods = vec![std::ptr::null_mut(); 2048];
+    let mut needed = 0u32;
+    if unsafe { K32EnumProcessModulesEx(h.0, mods.as_mut_ptr(), (mods.len() * size_of::<usize>()) as u32, &mut needed, LIST_MODULES_ALL) } == 0 {
+        return vec![];
+    }
+    mods.truncate((needed as usize / size_of::<usize>()).min(mods.len()));
+    let mut out = vec![];
+    for m in mods {
+        let mut name = [0u16; 1024];
+        let n = unsafe { K32GetModuleFileNameExW(h.0, m, name.as_mut_ptr(), name.len() as u32) } as usize;
+        let mut path = PathBuf::from(std::ffi::OsString::from_wide(&name[..n]));
+        let (mut mem, mut disk) = (vec![0u8; 4096], vec![0u8; 4096]);
+        let mut got = 0usize;
+        let read = unsafe { ReadProcessMemory(h.0, m as *const c_void, mem.as_mut_ptr() as *mut c_void, 4096, &mut got) } != 0;
+        let Ok(mut disk_n) = std::fs::File::open(&path).and_then(|mut f| f.read(&mut disk)) else { continue };
+        let u16at = |b: &[u8], o: usize| b.get(o..o + 2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize);
+        let pe = u16at(&disk, 0x3C); // e_lfanew is small in practice; the PE check below rejects anything odd
+        if u16at(&mem, pe + 4) != u16at(&disk, pe + 4) {
+            // a 32-bit process: Windows names its 32-bit system DLLs by their System32 path, but they live in SysWOW64
+            path = PathBuf::from(path.to_string_lossy().to_lowercase().replace(r"\system32\", r"\syswow64\"));
+            let Ok(n) = std::fs::File::open(&path).and_then(|mut f| f.read(&mut disk)) else { continue };
+            disk_n = n;
+        }
+        let opt = pe + 24;
+        if !read || got < 4096 || !disk.starts_with(b"MZ") || opt + 240 > disk_n || disk.get(pe..pe + 4) != Some(b"PE\0\0") {
+            continue;
+        }
+        // .NET assemblies are mapped by the .NET runtime itself, not by Windows' loader
+        let dirs = if u16at(&disk, opt) == 0x20b { opt + 112 } else { opt + 96 };
+        if disk[dirs + 14 * 8..dirs + 14 * 8 + 4] != [0; 4] {
+            continue;
+        }
+        let headers = (u32::from_le_bytes(disk[opt + 60..opt + 64].try_into().unwrap()) as usize).min(disk_n);
+        for b in [&mut mem, &mut disk] {
+            b[opt + 24..opt + 32].fill(0); // ImageBase (PE32+), BaseOfData + ImageBase (PE32)
+        }
+        if mem[..headers] != disk[..headers] {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Fixed disks only (no USB sticks, network or optical drives).

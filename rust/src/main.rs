@@ -231,9 +231,9 @@ impl App {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             }
         }
-        if let (false, Some(rules), false) = (progs.is_empty(), &sigs.rules, self.stop.load(Relaxed)) {
-            self.js("progress", &[json!(n), json!("Scanning memory of unsigned running programs…")]);
-            for f in engine::scan_memory(&progs, rules, &self.stop) {
+        if !progs.is_empty() && !self.stop.load(Relaxed) {
+            self.js("progress", &[json!(n), json!("Scanning memory of running programs…")]);
+            for f in engine::scan_memory(&progs, &sigs, &self.stop) {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             }
         }
