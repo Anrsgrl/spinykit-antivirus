@@ -373,14 +373,9 @@ mod count {
         let files: Vec<Vec<u8>> = walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file())
             .filter_map(|e| std::fs::read(e.path()).ok()).filter(|d| d.len() < 32 << 20).take(800).collect();
         let lines: Vec<&str> = src.lines().skip(1).collect();
-        // shortest text string (in bytes) of a rule
-        fn shortest(l: &str) -> usize {
-            l.split(" = \"\\x").skip(1).map(|t| 1 + t.split('"').next().unwrap().matches("\\x").count()).min().unwrap_or(99)
-        }
-        let groups: [(&str, fn(&str) -> bool); 4] = [
-            ("wide, shortest < 6 bytes", |l| l.contains(" wide") && shortest(l) < 6),
-            ("wide, shortest 6-9 bytes", |l| l.contains(" wide") && (6..10).contains(&shortest(l))),
-            ("wide, shortest >= 10 bytes", |l| l.contains(" wide") && shortest(l) >= 10),
+        let groups: [(&str, fn(&str) -> bool); 3] = [
+            ("wide/nocase strings", |l| l.contains(" wide") || l.contains("nocase")),
+            ("section offsets", |l| l.contains("pe.sections")),
             ("all", |_| true),
         ];
         for (name, keep) in groups {

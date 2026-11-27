@@ -279,12 +279,26 @@ fn yara_scanner(rules: &yara_x::Rules) -> yara_x::Scanner<'_> {
     s
 }
 
-/// "YARA: <rule>" for YARA Forge rules, "ClamAV: <name>" for converted ClamAV signatures.
+/// Spinykit's own behaviour rules (behaviour.yar), compiled once.
+fn behaviour_rules() -> &'static yara_x::Rules {
+    static RULES: std::sync::OnceLock<yara_x::Rules> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| yara_x::compile(include_str!("behaviour.yar")).expect("behaviour.yar compiles"))
+}
+
+/// "YARA: <rule>" for YARA Forge rules, "ClamAV: <name>" for converted ClamAV signatures, "Behaviour: <what>" or
+/// "~<trait>" for behaviour.yar.
 fn shown_name(m: &yara_x::Rule) -> String {
-    match m.metadata().find(|(k, _)| *k == "clam") {
-        Some((_, yara_x::MetaValue::String(name))) => format!("ClamAV: {name}"),
-        _ => format!("YARA: {}", m.identifier()),
+    for (k, v) in m.metadata() {
+        if let yara_x::MetaValue::String(v) = v {
+            match k {
+                "clam" => return format!("ClamAV: {v}"),
+                "threat" => return format!("Behaviour: {v}"),
+                "flag" => return format!("~{v}"),
+                _ => {}
+            }
+        }
     }
+    format!("YARA: {}", m.identifier())
 }
 
 /// One YARA-X scanner per rule set (core, and ClamAV body rules during manual scans). One per thread.
@@ -292,7 +306,7 @@ pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>);
 
 impl<'r> Scanners<'r> {
     pub fn new(sigs: &'r Sigs) -> Self {
-        Scanners(sigs.rules.iter().chain(&sigs.deep).map(yara_scanner).collect())
+        Scanners(sigs.rules.iter().chain(&sigs.deep).chain([behaviour_rules()]).map(yara_scanner).collect())
     }
 }
 
@@ -801,4 +815,41 @@ pub fn autostart_findings(files: &[PathBuf], ignored: &HashSet<String>) -> Vec<F
         .filter(|f| std::fs::read(f).is_ok_and(|d| !ignored.contains(&hex::encode(Sha256::digest(d)))))
         .map(|f| finding("suspicious", "Unsigned program starts with Windows from a user folder", f.to_string_lossy()))
         .collect()
+}
+
+#[cfg(test)]
+mod behaviour_tests {
+    fn names(data: &[u8]) -> Vec<String> {
+        yara_x::Scanner::new(super::behaviour_rules()).scan(data).unwrap().matching_rules().map(|m| super::shown_name(&m)).collect()
+    }
+
+    #[test]
+    fn behaviour_rules_need_a_program() {
+        // the words alone (a text file, an article about ransomware) are not a detection
+        assert!(names(b"Your files have been encrypted. Send bitcoin to decrypt your files. vssadmin delete shadows").is_empty());
+        assert!(names(b"Login Data Local State encrypted_key").is_empty());
+    }
+
+    /// How noisy each rule is on signed system programs. Run by hand: cargo test --release behaviour_noise -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn behaviour_noise() {
+        let mut counts = std::collections::BTreeMap::new();
+        let mut n = 0;
+        for dir in [r"C:\Windows\System32", r"C:\Program Files"] {
+            for e in walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+                let ext = super::ext_of(&e.path().to_string_lossy());
+                if ext != ".exe" && ext != ".dll" { continue }
+                let Ok(data) = std::fs::read(e.path()) else { continue };
+                n += 1;
+                for h in names(&data) {
+                    let c = counts.entry(h).or_insert((0, String::new()));
+                    c.0 += 1;
+                    if c.0 <= 3 { c.1 += &format!(" {}", e.path().display()) }
+                }
+            }
+        }
+        println!("{n} programs");
+        for (k, (c, ex)) in counts { println!("{c:>6} {k}:{ex}") }
+    }
 }

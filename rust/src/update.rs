@@ -198,7 +198,7 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     }
     let clam = Clam::open(&folder).ok();
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
-    let ver = if deep.is_some() { ver + "|deep" } else { ver }; // cached hits from a lighter scan don't count
+    let ver = if deep.is_some() { ver + "|deep" } else { ver } + "|b1"; // b1: behaviour.yar version, bump on change // cached hits from a lighter scan don't count
     Sigs { known, rules, deep, clam, ver }
 }
 
