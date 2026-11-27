@@ -192,6 +192,8 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
 
 /// `deep` also loads the ClamAV body/logical rules (manual scans only).
 pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
+    // ClamAV's body rules need ~800 MB; on a PC short of memory scan with the rest instead of pushing it into swap
+    let deep = deep && crate::sys::free_ram_mb() >= 1500;
     let known = Known::parse(&std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_else(|_| BUNDLED_HASHES.into()));
     let load = |name: &str| match std::fs::read(dir.join(name)).map(|b| yara_x::Rules::deserialize(&b)) {
         Ok(Ok(r)) => Some(r),

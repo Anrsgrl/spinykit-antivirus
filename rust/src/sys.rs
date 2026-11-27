@@ -159,8 +159,18 @@ pub fn watch(root: PathBuf, subtree: bool, tx: crossbeam_channel::Sender<PathBuf
 }
 
 /// Processes that have `path` open right now (Restart Manager), with their executable when we may see it.
+/// COM for this thread (once): Restart Manager and the shell call into COM, and on threads without it two of them
+/// starting urlmon at the same moment crashed the process (access violation in a critical section).
+fn com() {
+    thread_local!(static INIT: () = unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32);
+    });
+    INIT.with(|_| {});
+}
+
 pub fn lockers(path: &Path) -> Vec<(u32, String)> {
     use windows_sys::Win32::System::RestartManager::*;
+    com();
     let (mut session, mut key) = (0u32, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
     if unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) } != 0 {
         return vec![];
@@ -461,6 +471,7 @@ pub fn known_folders() -> Option<[PathBuf; 3]> {
 }
 
 pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    com();
     unsafe {
         let mut p: *mut u16 = std::ptr::null_mut();
         let ok = windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
@@ -595,4 +606,13 @@ pub fn persistence_tasks() -> Vec<Persist> {
                                    alarm: Some(("suspicious", "WMI event subscription runs a command")) },
         })
     }).collect()
+}
+
+/// Free physical memory in MB.
+pub fn free_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return u64::MAX }
+    m.ullAvailPhys >> 20
 }

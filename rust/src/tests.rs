@@ -944,3 +944,9 @@ fn tamper_on_this_pc() {
         println!("  {} {} {}", f.kind, f.name, f.path);
     }
 }
+
+#[test]
+fn free_ram_is_measured() {
+    let mb = sys::free_ram_mb();
+    assert!(mb > 0 && mb < 1 << 24, "{mb}");
+}
