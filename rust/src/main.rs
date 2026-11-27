@@ -102,9 +102,10 @@ impl App {
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
             "deep": if data_dir().join("clam.yrx").exists() { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
             "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0,
-            "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "autostart": sys::get_autostart("Spinykit"),
+            "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
             "windows": true,
             "due": s["daily"].as_bool().unwrap_or(false) && now() - s["last_quick"].as_f64().unwrap_or(0.0) > 86400.0,
+            "weekly_due": s["weekly"].as_bool().unwrap_or(false) && now() - s["last_full"].as_f64().unwrap_or(0.0) > 7.0 * 86400.0,
             "quarantined": store::list_quarantine(&Self::qdir()).len(),
         })
     }
@@ -119,7 +120,7 @@ impl App {
                 let on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
                 match arg(0).as_str() {
                     "autostart" => sys::set_autostart(on, "Spinykit"),
-                    n @ ("cloud" | "realtime" | "daily") => {
+                    n @ ("cloud" | "realtime" | "daily" | "usb" | "weekly") => {
                         self.settings.lock().unwrap()[n] = json!(on);
                         self.save();
                     }
@@ -267,8 +268,8 @@ impl App {
                 Err(e) => self.js("finding", &[json!("info"), json!("Cloud check failed"), json!(e.to_string())]),
             }
         }
-        if what == "quick" && !self.stop.load(Relaxed) {
-            self.settings.lock().unwrap()["last_quick"] = json!(now());
+        if (what == "quick" || what == "full") && !self.stop.load(Relaxed) {
+            self.settings.lock().unwrap()[format!("last_{what}")] = json!(now());
             self.save();
         }
         let stopped = self.stop.load(Relaxed).then_some("stopped");
@@ -399,6 +400,31 @@ impl App {
         }
     }
 
+    /// A USB stick, SD card or external disk was plugged in: its programs, scripts, shortcuts and documents get the
+    /// normal checks (with ClamAV's body rules when present) plus the USB-worm checks. Polls the drive letters
+    /// every 3 s: one GetLogicalDrives call, nothing else while nothing changes.
+    fn drives(&self) {
+        let mut mask = 0;
+        sys::new_drives(&mut mask); // drives present at start are covered by the full scan
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            for root in sys::new_drives(&mut mask) {
+                if !self.setting("usb") {
+                    continue;
+                }
+                let sigs = if data_dir().join("clam.yrx").exists() { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
+                let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+                let mut found = engine::drive_findings(&root);
+                engine::scan(engine::drive_files(&root), &sigs, None, &ignored, &AtomicBool::new(false), |_, _| {}, |f| found.push(f));
+                if !found.is_empty() {
+                    let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
+                    self.js("realtime", &[json!(list)]);
+                    self.send(UserEvent::Show);
+                }
+            }
+        }
+    }
+
     /// A decoy was changed, renamed or deleted: name the program that has it open, if it still does.
     fn ransomware(&self, decoy: &std::path::Path) {
         let me = std::process::id();
@@ -433,7 +459,7 @@ fn decoy_dirs() -> Vec<PathBuf> {
 
 fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let mut settings = json!({"cloud": false, "realtime": true, "daily": true, "last_quick": 0});
+    let mut settings = json!({"cloud": false, "realtime": true, "daily": true, "last_quick": 0, "usb": true, "weekly": false, "last_full": 0});
     if let Value::Object(saved) = read_json(&data_dir().join("settings.json")) {
         settings.as_object_mut().unwrap().extend(saved);
     }
@@ -450,6 +476,8 @@ fn main() -> wry::Result<()> {
             app.loaded.notify_all();
             let procs = app.clone();
             std::thread::spawn(move || procs.procmon());
+            let drives = app.clone();
+            std::thread::spawn(move || drives.drives());
             app.watch();
         });
     }

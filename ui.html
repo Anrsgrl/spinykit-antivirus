@@ -232,6 +232,8 @@
     <div class="toggles">
       <label class="toggle" title="Check new files in Downloads, Desktop, Startup, Temp and AppData as they arrive, and guard documents against ransomware"><input type="checkbox" id="realtime"><span class="switch"></span>Real-time</label>
       <label class="toggle" title="Run a quick scan when the app opens and the last one is over a day old"><input type="checkbox" id="daily"><span class="switch"></span>Daily scan</label>
+      <label class="toggle" title="Run a full scan when the last one is over a week old and no other scan is running"><input type="checkbox" id="weekly"><span class="switch"></span>Weekly full scan</label>
+      <label class="toggle" title="Check USB sticks, SD cards and external disks when they are plugged in"><input type="checkbox" id="usb"><span class="switch"></span>Scan USB drives</label>
       <label class="toggle" title="Ask CIRCL hashlookup about programs. Only SHA-1 hashes are sent, never files."><input type="checkbox" id="cloud"><span class="switch"></span>Cloud check</label>
       <label class="toggle" id="autoWrap" title="Open minimized when you sign in, so real-time watching keeps running"><input type="checkbox" id="autostart"><span class="switch"></span>Start with Windows</label>
     </div>
@@ -365,7 +367,7 @@
     $('rules').textContent = rules ? `+ ${rules.toLocaleString()} rules` : 'no YARA rules yet';
     $('updTag').textContent = ago(info.updated);
     $('qCount').textContent = info.quarantined;
-    for (const k of ['cloud', 'realtime', 'daily', 'autostart']) $(k).checked = info[k];
+    for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).checked = info[k];
     $('autoWrap').style.display = info.windows ? '' : 'none';
     showRealtime(info.realtime);
   }
@@ -495,11 +497,14 @@
     $('stop').onclick = () => api().stop();
     $('qall').onclick = quarantineAll;
     $('upd').onclick = update;
-    for (const k of ['cloud', 'realtime', 'daily', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
+    for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
     if (info.stale) update();                 // signatures older than a day, or never downloaded
     if (info.due) $('quick').click();          // daily quick scan
+    else if (info.weekly_due) $('full').click(); // weekly full scan
+    // the app often stays open for days (started with Windows): look again every 10 minutes
+    setInterval(async () => { if (!$('full').disabled && (await api().info()).weekly_due) $('full').click(); }, 600000);
   });
 </script>
 </body>

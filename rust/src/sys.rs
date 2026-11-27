@@ -275,6 +275,20 @@ pub fn fixed_drives() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Drives that appeared since the last call (USB sticks, SD cards, and external disks, which report as fixed).
+/// `mask` holds the drive letters seen so far; one GetLogicalDrives call when nothing changed.
+pub fn new_drives(mask: &mut u32) -> Vec<PathBuf> {
+    let now = unsafe { GetLogicalDrives() };
+    let added = now & !*mask;
+    *mask = now;
+    (0..26u8)
+        .filter(|i| added & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|d| matches!(unsafe { GetDriveTypeW(wide(d).as_ptr()) }, 2 | 3))
+        .map(PathBuf::from)
+        .collect()
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start with Windows (current user only, HKCU Run key) so real-time watching keeps going after a reboot.
