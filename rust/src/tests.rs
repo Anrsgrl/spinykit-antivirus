@@ -872,3 +872,72 @@ fn persistence_on_this_pc() {
         println!("{pass} scan of {} files: {:?}", files.len(), t.elapsed());
     }
 }
+
+#[test]
+fn hosts_file_redirects() {
+    let text = "# comment\n127.0.0.1 localhost\n0.0.0.0 ads.doubleclick.net tracker.example  # ad-block list\n\
+                0.0.0.0 www.kaspersky.com\n10.1.2.3 accounts.google.com\n10.1.2.3 nas.home\n203.0.113.9 online.mybank.example\n\
+                0.0.0.0 mybank.example\n";
+    let got: Vec<(String, String)> = engine::hosts_findings(text, "hosts").into_iter().map(|f| (f.name, f.path)).collect();
+    assert_eq!(got, [
+        ("Hosts file redirects www.kaspersky.com to 0.0.0.0".into(), "hosts line 4".into()),
+        ("Hosts file redirects accounts.google.com to 10.1.2.3".into(), "hosts line 5".into()),
+        ("Hosts file redirects online.mybank.example to 203.0.113.9".into(), "hosts line 7".into()),
+    ]);
+}
+
+#[test]
+fn tampering_policies_proxy_and_user_root_certificate() {
+    use windows_sys::Win32::Security::Cryptography::*;
+    use windows_sys::Win32::System::Registry::*;
+    let test = r"Software\SpinykitTest\";
+    let set = |path: &str, name: &str, kind: u32, data: &[u8]| unsafe {
+        assert_eq!(RegSetKeyValueW(HKEY_CURRENT_USER, sys::wide(format!("{test}{path}")).as_ptr(), sys::wide(name).as_ptr(), kind,
+                                   data.as_ptr() as _, data.len() as u32), 0);
+    };
+    let wide_bytes = |s: &str| sys::wide(s).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+    set(r"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr", REG_DWORD, &1u32.to_le_bytes());
+    set(r"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools", REG_DWORD, &0u32.to_le_bytes());
+    let inet = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    set(inet, "ProxyEnable", REG_DWORD, &1u32.to_le_bytes());
+    set(inet, "ProxyServer", REG_SZ, &wide_bytes("127.0.0.1:8888"));
+    // a self-signed root in a throwaway user store (adding one to the real Root store asks the user first)
+    const CERT: &str = "308201983082013fa0030201020214421b2961c1ad7f83eb430a03238bf121aab9e072300a06082a8648ce3d04030230223120301e06035504030c175370696e796b69742054657374204d49544d20526f6f74301e170d3236313132373139343330385a170d3336313132343139343330385a30223120301e06035504030c175370696e796b69742054657374204d49544d20526f6f743059301306072a8648ce3d020106082a8648ce3d030107034200049ec1c252d7e4f648def6a3bb84bd9f9a6a4771fd924fdb8655b50831c278c168563ce9b47891d076886f4ae941fddfab4bda1479ad3ef8e30a7918ac9e3c6714a3533051301d0603551d0e04160414a6f192844ec8f7ca7dd641be085bdbc6ac846211301f0603551d23041830168014a6f192844ec8f7ca7dd641be085bdbc6ac846211300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203470030440220370326d74e18c98926eb9fdbe6c639915a1c5c31c5868482c6481cd0ab2a916c022072c81a3ac61139b8d5a78d087e1103efad79031e8a118be86f8101f871e96502";
+    let der = hex::decode(CERT).unwrap();
+    let store_name = "SpinykitTestRoot";
+    unsafe {
+        let s = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, sys::wide(store_name).as_ptr() as _);
+        assert!(!s.is_null());
+        assert!(CertAddEncodedCertificateToStore(s, X509_ASN_ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_REPLACE_EXISTING, std::ptr::null_mut()) != 0);
+        CertCloseStore(s, 0);
+    }
+    let d = tmp();
+    std::fs::write(d.join("hosts"), "127.0.0.1 localhost\n").unwrap();
+    let found = engine::tamper_findings(&d.join("hosts"), test, store_name);
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(r"Software\SpinykitTest").as_ptr());
+        RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(format!(r"Software\Microsoft\SystemCertificates\{store_name}")).as_ptr());
+    }
+    // HKLM is read as it is on this PC; only what the test planted is checked
+    let mut got: Vec<String> = found.iter().filter(|f| f.path.contains("SpinykitTest") || f.path.starts_with("Certificate"))
+        .map(|f| format!("{} {}", f.kind, f.name)).collect();
+    got.sort();
+    assert_eq!(got, [
+        "suspicious Root certificate added for this user: Spinykit Test MITM Root",
+        "suspicious Task Manager disabled by policy",
+        "suspicious Web traffic goes through proxy 127.0.0.1:8888",
+    ], "{found:?}");
+}
+
+/// What the tampering checks list on this PC. Run by hand: cargo test --release tamper_on_this_pc -- --ignored --nocapture
+#[test]
+#[ignore]
+fn tamper_on_this_pc() {
+    let hosts = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\drivers\etc\hosts");
+    let t0 = std::time::Instant::now();
+    let found = engine::tamper_findings(&hosts, "", "Root");
+    println!("tamper checks in {:?}: {} findings", t0.elapsed(), found.len());
+    for f in found {
+        println!("  {} {} {}", f.kind, f.name, f.path);
+    }
+}

@@ -238,7 +238,10 @@ impl App {
             persist.extend(t);
         }
         drop(cache);
-        let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter().chain(engine::persistence_findings(&persist, &ignored));
+        let hosts = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\drivers\etc\hosts");
+        let tamper = if what == "quick" { engine::tamper_findings(&hosts, "", "Root") } else { vec![] };
+        let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter()
+            .chain(engine::persistence_findings(&persist, &ignored)).chain(tamper);
         for f in autostart_found {
             if !flagged.contains(&f.path) {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
