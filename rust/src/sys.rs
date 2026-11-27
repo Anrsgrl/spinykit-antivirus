@@ -68,17 +68,86 @@ pub fn running_programs() -> BTreeMap<PathBuf, Vec<u32>> {
     unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed) };
     let mut out: BTreeMap<PathBuf, Vec<u32>> = BTreeMap::new();
     for &pid in &pids[..needed as usize / 4] {
-        let Some(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { continue };
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        if unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut size) } != 0 {
-            let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..size as usize]));
-            if p.is_file() {
-                out.entry(p).or_default().push(pid);
-            }
+        if let Some(p) = image(pid).filter(|p| p.is_file()) {
+            out.entry(p).or_default().push(pid);
         }
     }
     out
+}
+
+/// Executable path of a running process.
+pub fn image(pid: u32) -> Option<PathBuf> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    (unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut size) } != 0)
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..size as usize])))
+}
+
+/// Sends the path of every file created, written, renamed or deleted under `root` (Windows change notifications,
+/// no polling) from a thread of its own, until the folder goes away or `tx` is dropped.
+pub fn watch(root: PathBuf, subtree: bool, tx: crossbeam_channel::Sender<PathBuf>) {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    std::thread::spawn(move || {
+        let h = unsafe {
+            CreateFileW(wide(&root).as_ptr(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut())
+        };
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return;
+        }
+        let h = Handle(h);
+        let mut buf = vec![0u32; 16384]; // 64 KB (the limit for network folders), DWORD-aligned as required
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        loop {
+            let mut got = 0u32;
+            let ok = unsafe {
+                ReadDirectoryChangesW(h.0, buf.as_mut_ptr() as *mut c_void, (buf.len() * 4) as u32, subtree as i32,
+                                      filter, &mut got, std::ptr::null_mut(), None)
+            };
+            if ok == 0 {
+                return;
+            }
+            // shortcut: got == 0 means the buffer overflowed and events were lost; rescan the root if that shows up
+            let mut off = 0usize;
+            while got > 0 {
+                let info = unsafe { &*((buf.as_ptr() as *const u8).add(off) as *const FILE_NOTIFY_INFORMATION) };
+                let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
+                if tx.send(root.join(std::ffi::OsString::from_wide(name))).is_err() {
+                    return;
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                off += info.NextEntryOffset as usize;
+            }
+        }
+    });
+}
+
+/// Processes that have `path` open right now (Restart Manager), with their executable when we may see it.
+pub fn lockers(path: &Path) -> Vec<(u32, String)> {
+    use windows_sys::Win32::System::RestartManager::*;
+    let (mut session, mut key) = (0u32, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
+    if unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) } != 0 {
+        return vec![];
+    }
+    let p = wide(path);
+    let mut infos: [RM_PROCESS_INFO; 16] = unsafe { std::mem::zeroed() };
+    let (mut needed, mut count, mut reasons) = (0u32, infos.len() as u32, 0u32);
+    let ok = unsafe {
+        RmRegisterResources(session, 1, &p.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0
+            && RmGetList(session, &mut needed, &mut count, infos.as_mut_ptr(), &mut reasons) == 0
+    };
+    unsafe { RmEndSession(session) };
+    if !ok {
+        return vec![];
+    }
+    infos[..count as usize].iter().map(|i| {
+        let pid = i.Process.dwProcessId;
+        let name = String::from_utf16_lossy(&i.strAppName[..i.strAppName.iter().position(|&c| c == 0).unwrap_or(256)]);
+        (pid, image(pid).map_or(name, |p| p.to_string_lossy().into()))
+    }).collect()
 }
 
 /// Calls `each` with the committed, readable memory regions of a process (up to `budget` bytes in all).
@@ -200,16 +269,19 @@ pub fn autostart_files() -> Vec<PathBuf> {
 
 /// Where Windows really keeps Downloads, Desktop and Startup (users often move Downloads to another drive).
 pub fn known_folders() -> Option<[PathBuf; 3]> {
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Startup, SHGetKnownFolderPath};
-    let get = |id: &windows_sys::core::GUID| unsafe {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Startup};
+    Some([known_folder(&FOLDERID_Downloads)?, known_folder(&FOLDERID_Desktop)?, known_folder(&FOLDERID_Startup)?])
+}
+
+pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    unsafe {
         let mut p: *mut u16 = std::ptr::null_mut();
-        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
+        let ok = windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
         let path = ok.then(|| {
             let len = (0..).take_while(|&i| *p.add(i) != 0).count();
             PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len)))
         });
         windows_sys::Win32::System::Com::CoTaskMemFree(p as *const c_void);
         path
-    };
-    Some([get(&FOLDERID_Downloads)?, get(&FOLDERID_Desktop)?, get(&FOLDERID_Startup)?])
+    }
 }
