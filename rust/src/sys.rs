@@ -371,3 +371,127 @@ pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
         path
     }
 }
+
+// --- persistence beyond the Run keys --------------------------------------------------------
+
+/// One way something starts again after a reboot: where it is registered, the command it runs, and an alarm
+/// (kind, reason) when the registration itself is a red flag whatever file it names.
+pub struct Persist {
+    pub source: String,
+    pub command: String,
+    pub alarm: Option<(&'static str, &'static str)>,
+}
+
+fn reg_str(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let (p, n) = (wide(path), wide(name));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
+    let mut buf = vec![0u16; 4096];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(root, p.as_ptr(), n.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut size) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+fn subkeys(root: HKEY, path: &str) -> Vec<String> {
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut key) } != 0 {
+        return vec![];
+    }
+    let mut out = vec![];
+    for i in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let r = unsafe { RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        if r != 0 {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    unsafe { RegCloseKey(key) };
+    out
+}
+
+/// Services' ImagePath uses NT forms: "\SystemRoot\...", "System32\..." relative to Windows, "\??\C:\...".
+fn service_path(p: &str) -> String {
+    let p = p.strip_prefix(r"\??\").unwrap_or(p);
+    let l = p.to_lowercase();
+    if l.starts_with(r"\systemroot\") {
+        format!("%SystemRoot%{}", &p[11..])
+    } else if l.starts_with(r"system32\") || l.starts_with(r"syswow64\") {
+        format!(r"%SystemRoot%\{p}")
+    } else {
+        p.to_string()
+    }
+}
+
+const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+// sticky keys, ease of access & co. run on the logon screen as SYSTEM: a debugger on them is a backdoor
+const ACCESSIBILITY: &[&str] = &["sethc.exe", "utilman.exe", "osk.exe", "magnify.exe", "narrator.exe", "displayswitch.exe", "atbroker.exe"];
+
+/// Registry persistence: services (ImagePath, ServiceDll), Winlogon Shell/Userinit, IFEO debuggers, AppInit_DLLs
+/// and per-user COM servers (HKCU CLSID, which wins over the machine-wide registration).
+pub fn persistence_registry() -> Vec<Persist> {
+    let mut out = vec![];
+    let mut add = |source: String, command: String, alarm| out.push(Persist { source, command, alarm });
+    let svc = r"SYSTEM\CurrentControlSet\Services";
+    for s in subkeys(HKEY_LOCAL_MACHINE, svc) {
+        let key = format!(r"{svc}\{s}");
+        if let Some(p) = reg_str(HKEY_LOCAL_MACHINE, &key, "ImagePath") {
+            add(format!("Service {s}"), service_path(&p), None);
+        }
+        if let Some(p) = reg_str(HKEY_LOCAL_MACHINE, &format!(r"{key}\Parameters"), "ServiceDll") {
+            add(format!("Service {s}"), format!("\"{}\"", service_path(&p)), None);
+        }
+    }
+    let winlogon = format!(r"{NT}\Winlogon");
+    for (root, hive) in [(HKEY_LOCAL_MACHINE, "HKLM"), (HKEY_CURRENT_USER, "HKCU")] {
+        if let Some(shell) = reg_str(root, &winlogon, "Shell").filter(|s| !s.trim().is_empty()) {
+            let normal = shell.trim().to_lowercase().rsplit('\\').next() == Some("explorer.exe");
+            add(format!(r"{hive}\Winlogon Shell"), shell, (!normal).then_some(("suspicious", "Windows shell replaced")));
+        }
+    }
+    if let Some(init) = reg_str(HKEY_LOCAL_MACHINE, &winlogon, "Userinit") {
+        let normal = init.split(',').map(str::trim).filter(|t| !t.is_empty()).all(|t| t.to_lowercase().ends_with(r"\userinit.exe"));
+        add(r"HKLM\Winlogon Userinit".into(), init, (!normal).then_some(("suspicious", "Extra program runs at every logon")));
+    }
+    let ifeo = format!(r"{NT}\Image File Execution Options");
+    for exe in subkeys(HKEY_LOCAL_MACHINE, &ifeo) {
+        if let Some(d) = reg_str(HKEY_LOCAL_MACHINE, &format!(r"{ifeo}\{exe}"), "Debugger").filter(|d| !d.trim().is_empty()) {
+            let alarm = ACCESSIBILITY.contains(&exe.to_lowercase().as_str()).then_some(("threat", "Logon-screen backdoor (accessibility program hijacked)"));
+            add(format!("Runs instead of {exe} (IFEO debugger)"), d, alarm);
+        }
+    }
+    for path in [format!(r"{NT}\Windows"), format!(r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows")] {
+        if let Some(dlls) = reg_str(HKEY_LOCAL_MACHINE, &path, "AppInit_DLLs").filter(|d| !d.trim().is_empty()) {
+            add("AppInit_DLLs".into(), dlls, Some(("suspicious", "DLL loaded into every program (AppInit_DLLs)")));
+        }
+    }
+    let clsid = r"Software\Classes\CLSID";
+    for c in subkeys(HKEY_CURRENT_USER, clsid) {
+        for server in ["InprocServer32", "LocalServer32"] {
+            if let Some(p) = reg_str(HKEY_CURRENT_USER, &format!(r"{clsid}\{c}\{server}"), "").filter(|p| !p.trim().is_empty()) {
+                let quoted = if p.starts_with('"') { p } else { format!("\"{p}\"") }; // DLL paths with spaces come unquoted
+                add(format!(r"HKCU COM object {c}"), quoted, None);
+            }
+        }
+    }
+    out
+}
+
+/// Scheduled tasks and WMI event subscriptions. Both need admin to read from disk/registry directly, but the
+/// user may list them through PowerShell (~3 s, so callers run this on a thread of its own).
+pub fn persistence_tasks() -> Vec<Persist> {
+    let script = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+        Get-ScheduledTask | % { foreach ($a in $_.Actions) { if ($a.Execute) { 'T' + $_.TaskPath + $_.TaskName + "`t" + $a.Execute + ' ' + $a.Arguments } } }
+        Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer | % { 'W' + $_.Name + "`t" + $_.CommandLineTemplate }
+        Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer | % { 'W' + $_.Name + "`t" + ($_.ScriptText -replace '\s+', ' ') }"#;
+    let ps = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let Some(o) = crate::engine::run(std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", script]), 60) else { return vec![] };
+    String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| {
+        let (src, cmd) = l.split_once('\t')?;
+        Some(match src.split_at(1) {
+            ("T", name) => Persist { source: format!("Scheduled task {name}"), command: cmd.trim().into(), alarm: None },
+            (_, name) => Persist { source: format!("WMI subscription {name}"), command: cmd.trim().into(),
+                                   alarm: Some(("suspicious", "WMI event subscription runs a command")) },
+        })
+    }).collect()
+}

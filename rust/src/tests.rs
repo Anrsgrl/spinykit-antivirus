@@ -743,3 +743,55 @@ fn memory_scan_bench() {
         println!("  {} {} {}", f.kind, f.name, f.path);
     }
 }
+
+#[test]
+fn persistence_entries() {
+    let d = tmp();
+    let exe = d.join("updater.exe");
+    std::fs::write(&exe, b"MZ unsigned").unwrap();
+    let p = |source: &str, command: String, alarm| sys::Persist { source: source.into(), command, alarm };
+    let entries = [
+        p("Scheduled task \\Updater", format!("\"{}\" /silent", exe.display()), None),
+        p("Scheduled task \\Cleanup", "cmd.exe /c vssadmin delete shadows /all /quiet".into(), None),
+        p("WMI subscription Evil", "powershell -w hidden -c calc".into(), Some(("suspicious", "WMI event subscription runs a command"))),
+        p("Scheduled task \\Normal", r"C:\Windows\System32\defrag.exe -c".into(), None),
+    ];
+    let mut got: Vec<(String, String)> = engine::persistence_findings(&entries, &HashSet::new()).into_iter().map(|f| (f.kind.to_string(), f.name)).collect();
+    got.sort();
+    assert_eq!(got, [
+        ("suspicious".into(), "Suspicious script: Hidden PowerShell window (WMI subscription Evil)".into()),
+        ("suspicious".into(), "Unsigned program starts with Windows from a user folder (Scheduled task \\Updater)".into()),
+        ("suspicious".into(), "WMI event subscription runs a command: powershell -w hidden -c calc (WMI subscription Evil)".into()),
+        ("threat".into(), "Script: Deletes shadow copies (ransomware) (Scheduled task \\Cleanup)".into()),
+    ]);
+}
+
+/// What the persistence checks list on this PC. Run by hand: cargo test --release persistence_on_this_pc -- --ignored --nocapture
+#[test]
+#[ignore]
+fn persistence_on_this_pc() {
+    let t = std::time::Instant::now();
+    let reg = sys::persistence_registry();
+    let reg_time = t.elapsed();
+    let tasks = sys::persistence_tasks();
+    println!("registry: {} entries in {reg_time:?}, tasks+WMI: {} entries in {:?}", reg.len(), tasks.len(), t.elapsed() - reg_time);
+    let all: Vec<_> = reg.into_iter().chain(tasks).collect();
+    let files: HashSet<PathBuf> = all.iter().flat_map(|e| sys::files_in_command(&e.command)).collect();
+    println!("{} distinct files", files.len());
+    let home = std::env::var("USERPROFILE").unwrap().to_lowercase();
+    for e in all.iter().filter(|e| sys::files_in_command(&e.command).iter().any(|f| f.to_string_lossy().to_lowercase().starts_with(&home))) {
+        println!("  in user folder: {} -> {}", e.source, e.command);
+    }
+    for f in engine::persistence_findings(&all, &HashSet::new()) {
+        println!("  {} {} {}", f.kind, f.name, f.path);
+    }
+    // extra quick-scan cost of checking those files: first scan, then with the cache warm
+    let s = update::load_sigs(&store::data_dir(), false);
+    let dir = tmp();
+    let cache = Cache::open(&dir.join("c.redb")).unwrap();
+    for pass in ["cold", "warm"] {
+        let t = std::time::Instant::now();
+        engine::scan(files.iter().cloned(), &s, Some(&cache), &HashSet::new(), &AtomicBool::new(false), |_, _| {}, |f| println!("  scan: {} {} {}", f.kind, f.name, f.path));
+        println!("{pass} scan of {} files: {:?}", files.len(), t.elapsed());
+    }
+}

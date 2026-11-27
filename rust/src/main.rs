@@ -188,16 +188,20 @@ impl App {
         let mut programs: HashMap<String, String> = HashMap::new(); // sha1 -> path
         let mut progs = Default::default();
         let mut autostart = vec![];
+        let (mut persist, mut tasks) = (vec![], None);
         let paths: Box<dyn Iterator<Item = PathBuf> + Send> = match what {
             "quick" => {
                 self.js("progress", &[json!(0), json!("Listing running programs…")]);
                 progs = sys::running_programs();
                 autostart = sys::autostart_files();
+                tasks = Some(std::thread::spawn(sys::persistence_tasks)); // ~3 s of PowerShell, joined after the walk
+                persist = sys::persistence_registry();
                 // Kaspersky/Norton-style quick scan: memory, autostart, and where downloads and droppers land
                 let dirs: Vec<PathBuf> = engine::quick_dirs().into_iter().chain([std::env::temp_dir()]).filter(|d| d.is_dir()).collect();
                 // a folder inside another listed folder is walked once, not twice
                 let dirs = dirs.iter().filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o))).cloned().collect();
-                let first: std::collections::BTreeSet<PathBuf> = progs.keys().cloned().chain(autostart.iter().cloned()).collect();
+                let first: std::collections::BTreeSet<PathBuf> = progs.keys().cloned().chain(autostart.iter().cloned())
+                    .chain(persist.iter().flat_map(|e| sys::files_in_command(&e.command))).collect();
                 Box::new(first.into_iter().chain(engine::walk(dirs)))
             }
             "full" => {
@@ -225,8 +229,17 @@ impl App {
                 flagged.insert(f.path.clone());
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             });
+        if let Some(t) = tasks.and_then(|t| t.join().ok()) {
+            let files: Vec<PathBuf> = t.iter().flat_map(|e| sys::files_in_command(&e.command)).collect();
+            engine::scan(files.into_iter(), &sigs, cache.as_ref(), &ignored, &self.stop, |_, _| {}, |f| {
+                flagged.insert(f.path.clone());
+                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+            });
+            persist.extend(t);
+        }
         drop(cache);
-        for f in engine::autostart_findings(&autostart, &ignored) {
+        let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter().chain(engine::persistence_findings(&persist, &ignored));
+        for f in autostart_found {
             if !flagged.contains(&f.path) {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             }
