@@ -18,8 +18,8 @@ use crate::store::data_dir;
 use crate::sys;
 
 pub const MAX_BYTES: u64 = 64 << 20; // YARA and archive members above this size are skipped
-const ARCHIVE_BUDGET: u64 = 256 << 20; // max bytes unpacked per archive (zip-bomb guard)
-const MAX_DEPTH: u32 = 2; // archives inside archives are opened this deep
+const ARCHIVE_BUDGET: u64 = 256 << 20; // max bytes unpacked per scanned file, nested archives included (zip-bomb guard)
+const MAX_DEPTH: u32 = 3; // archives inside archives are opened this deep
 
 pub const EXEC_EXT: &[&str] = &[".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".jar", ".lnk", ".sys"];
 // what a user double-clicks; "report.pdf.dll" is a normal library name, not a trick
@@ -27,7 +27,9 @@ const LAUNCH_EXT: &[&str] = &[".exe", ".msi", ".scr", ".com", ".pif", ".bat", ".
 const DOC_EXT: &[&str] = &[".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".mp3", ".mp4", ".zip", ".rar"];
 const ARCHIVE_EXT: &[&str] = &[".zip", ".jar", ".apk"];
 const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotm", ".xltm"];
-const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz"];
+// bsdtar 3.8 (System32 tar.exe) reads all of these; .img is usually an ISO. It can't read .vhd, .msi or .arj.
+const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
+                              ".zst", ".tzst", ".cpio", ".xar"];
 // YARA only runs on types that can carry code; skipping photos/videos makes the first scan several times faster
 const YARA_EXTRA: &[&str] = &[".doc", ".xls", ".ppt", ".rtf", ".pdf", ".htm", ".html", ".svg", ".wsf", ".chm", ".one",
                               ".iso", ".img", ".py", ".sh", ".so", ".dylib", ".elf", ".bin", ".dat", ".tmp", ""];
@@ -401,6 +403,51 @@ fn member_findings(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &m
     found
 }
 
+thread_local! {
+    // per scanned file, shared by every archive nested inside it (one file is scanned on one thread)
+    static LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ENCRYPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Takes `n` bytes from the unpack budget of the file being scanned.
+fn take(n: u64) -> bool {
+    LEFT.with(|l| n <= l.get() && { l.set(l.get() - n); true })
+}
+
+/// Start offset and type of an archive appended to a Windows program (WinRAR/7-Zip/zip self-extractors, droppers).
+fn sfx(data: &[u8]) -> Option<(usize, &'static str)> {
+    let end = pe_sections(data).iter().map(|s| s.2.as_ptr() as usize - data.as_ptr() as usize + s.2.len()).max()?;
+    let tail = data.get(end..)?;
+    // the archive follows the stub's own resources/config text; 4 MB covers WinRAR's and 7-Zip's
+    let head = &tail[..tail.len().min(4 << 20)];
+    [(&b"Rar!\x1a\x07"[..], ".rar"), (b"7z\xbc\xaf\x27\x1c", ".7z"), (b"PK\x03\x04", ".zip")].iter()
+        .filter_map(|(magic, ext)| head.windows(magic.len()).position(|w| w == *magic).map(|i| (end + i, *ext)))
+        .min()
+}
+
+/// Opens an archive held in memory (an archive member, or a program's appended archive) at nesting `depth`.
+fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+    if depth >= MAX_DEPTH {
+        return vec![];
+    }
+    if ARCHIVE_EXT.contains(&ext) || OFFICE_X.contains(&ext) {
+        return scan_zip(Cursor::new(data), shown, ext, sigs, scanner, depth);
+    }
+    if PACKED_EXT.contains(&ext) {
+        // bsdtar needs a file: a temp copy in our data folder (full scans skip it), deleted right after
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let tmp = data_dir().join(format!("inner-{}-{nanos}{ext}", std::process::id()));
+        let found = std::fs::create_dir_all(data_dir()).and_then(|_| std::fs::write(&tmp, data))
+            .map(|_| scan_packed(&tmp, shown, sigs, scanner, depth)).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp);
+        return found;
+    }
+    match sfx(data) {
+        Some((at, kind)) if ext == ".exe" => scan_bytes(&data[at..], kind, shown, sigs, scanner, depth),
+        _ => vec![],
+    }
+}
+
 /// Checks every member of a zip/jar/apk in memory (and zips inside it), and flags Office files with macros.
 /// Encrypted, huge or over-budget members are skipped.
 fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
@@ -417,27 +464,28 @@ fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, sc
                 found.push(finding("suspicious", "Office file with macros", shown_base));
             }
         }
-        return found;
     }
-    let mut budget = ARCHIVE_BUDGET;
     for i in 0..z.len() {
-        let Ok(mut m) = z.by_index(i) else { continue }; // encrypted or unsupported method
-        if m.is_dir() || m.size() > MAX_BYTES || m.size() > budget {
+        if z.by_index_raw(i).is_ok_and(|m| m.encrypted()) {
+            ENCRYPTED.set(true);
+            continue;
+        }
+        let Ok(mut m) = z.by_index(i) else { continue }; // unsupported method
+        let mname = m.name().map(|n| n.to_string()).unwrap_or_default();
+        // Office files: only embedded objects (OLE packages, programs); the XML parts are the document checks' job
+        let skip = OFFICE_X.contains(&ext) && !mname.contains("/embeddings/");
+        if m.is_dir() || skip || m.size() > MAX_BYTES || !take(m.size()) {
             continue;
         }
         let mut data = Vec::with_capacity(m.size() as usize);
-        let limit = m.size().min(budget);
-        if (&mut m).take(limit).read_to_end(&mut data).is_err() {
+        let size = m.size();
+        if (&mut m).take(size).read_to_end(&mut data).is_err() {
             continue;
         }
-        budget -= data.len() as u64;
-        let mname = m.name().map(|n| n.to_string()).unwrap_or_default();
         let shown = format!("{shown_base} > {mname}");
         let mext = ext_of(&mname);
         found.extend(member_findings(&data, &mext, &shown, sigs, scanner));
-        if (ARCHIVE_EXT.contains(&mext.as_str()) || OFFICE_X.contains(&mext.as_str())) && depth + 1 < MAX_DEPTH {
-            found.extend(scan_zip(Cursor::new(data), &shown, &mext, sigs, scanner, depth + 1));
-        }
+        found.extend(scan_bytes(&data, &mext, &shown, sigs, scanner, depth + 1));
     }
     found
 }
@@ -451,15 +499,16 @@ fn tar_exe() -> PathBuf {
 pub fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::Output> {
     use std::os::windows::process::CommandExt;
     let mut child = cmd.creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().ok()?;
+    let (mut out, mut err) = (child.stdout.take()?, child.stderr.take()?);
     let reader = std::thread::spawn(move || { let mut v = vec![]; out.read_to_end(&mut v).map(|_| v) });
+    let err_reader = std::thread::spawn(move || { let mut v = vec![]; let _ = err.read_to_end(&mut v); v });
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stdout = reader.join().ok()?.ok()?;
-                return Some(std::process::Output { status, stdout, stderr: vec![] });
+                return Some(std::process::Output { status, stdout, stderr: err_reader.join().ok()? });
             }
             Ok(None) if start.elapsed().as_secs() < secs => std::thread::sleep(Duration::from_millis(30)),
             _ => {
@@ -472,20 +521,30 @@ pub fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::O
 
 /// rar/7z/iso/cab/tar: lists sizes first (zip-bomb guard), unpacks into a temp folder inside our data folder
 /// (full scans skip it), scans the members like normal files and deletes the folder.
-fn scan_packed(path: &Path, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+fn scan_packed(path: &Path, shown: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
     let tar = tar_exe();
+    // bsdtar says so on stderr: "Encryption is not supported", "Reading encrypted data ...", "... passphrase"
+    let encrypted = |o: &std::process::Output| {
+        let e = String::from_utf8_lossy(&o.stderr).to_lowercase();
+        if e.contains("encrypt") || e.contains("passphrase") {
+            ENCRYPTED.set(true);
+        }
+    };
     let Some(listing) = run(std::process::Command::new(&tar).arg("-tvf").arg(path), 60) else { return vec![] };
+    encrypted(&listing);
     let text = String::from_utf8_lossy(&listing.stdout);
     let sizes: Option<Vec<u64>> = text.lines().filter(|l| l.starts_with('-'))
         .map(|l| l.split_whitespace().nth(4).and_then(|s| s.parse().ok())).collect();
     let Some(sizes) = sizes else { return vec![] };
-    if !listing.status.success() || sizes.is_empty() || sizes.iter().sum::<u64>() > ARCHIVE_BUDGET {
+    if !listing.status.success() || sizes.is_empty() || !take(sizes.iter().sum()) {
         return vec![];
     }
     let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let tmp = data_dir().join(format!("unpack-{}-{nanos}", std::process::id()));
     let mut found = vec![];
-    if std::fs::create_dir_all(&tmp).is_ok() && run(std::process::Command::new(&tar).arg("-xf").arg(path).arg("-C").arg(&tmp), 120).is_some() {
+    let unpacked = std::fs::create_dir_all(&tmp).ok().and_then(|_| run(std::process::Command::new(&tar).arg("-xf").arg(path).arg("-C").arg(&tmp), 120));
+    if let Some(out) = unpacked {
+        encrypted(&out);
         for member in walkdir::WalkDir::new(&tmp).into_iter().flatten().filter(|e| e.file_type().is_file()) {
             let m = member.path();
             let Ok((_, inner)) = check_file(m, sigs, scanner, None, false, &HashSet::new(), depth + 1) else { continue };
@@ -493,7 +552,7 @@ fn scan_packed(path: &Path, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> 
             let ms = m.to_string_lossy();
             for f in inner {
                 let rest = f.path.strip_prefix(ms.as_ref()).unwrap_or("");
-                found.push(finding(f.kind, f.name, format!("{} > {rel}{rest}", path.display())));
+                found.push(finding(f.kind, f.name, format!("{shown} > {rel}{rest}")));
             }
         }
     }
@@ -613,14 +672,26 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             found.extend(entry.hits.iter().filter_map(|h| h.strip_prefix('~')).map(|h| finding("suspicious", h, &shown)));
         }
     }
+    if depth == 0 {
+        LEFT.set(ARCHIVE_BUDGET);
+        ENCRYPTED.set(false);
+    }
     if depth < MAX_DEPTH {
         if ARCHIVE_EXT.contains(&ext.as_str()) || OFFICE_X.contains(&ext.as_str()) {
             if let Ok(f) = File::open(path) {
                 found.extend(scan_zip(io::BufReader::new(f), &shown, &ext, sigs, scanner, depth));
             }
         } else if PACKED_EXT.contains(&ext.as_str()) {
-            found.extend(scan_packed(path, sigs, scanner, depth));
+            found.extend(scan_packed(path, &shown, sigs, scanner, depth));
+        } else if ext == ".exe" && entry.size <= MAX_BYTES {
+            if let Ok(map) = File::open(path).and_then(|f| unsafe { memmap2::Mmap::map(&f) }) {
+                found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
+            }
         }
+    }
+    // a password hides the payload from every scanner: a classic way to deliver malware
+    if depth == 0 && ENCRYPTED.get() && (in_downloads || sys::from_internet(path)) {
+        found.push(finding("suspicious", "Encrypted archive (password-protected) from the internet", &shown));
     }
     Ok((entry, found))
 }
