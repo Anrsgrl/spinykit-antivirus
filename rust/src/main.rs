@@ -226,7 +226,9 @@ impl App {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             });
         drop(cache);
-        for f in engine::autostart_findings(&autostart, &ignored) {
+        let hosts = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\drivers\etc\hosts");
+        let tamper = if what == "quick" { engine::tamper_findings(&hosts, "", "Root") } else { vec![] };
+        for f in engine::autostart_findings(&autostart, &ignored).into_iter().chain(tamper) {
             if !flagged.contains(&f.path) {
                 self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
             }

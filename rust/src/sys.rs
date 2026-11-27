@@ -300,6 +300,76 @@ pub fn get_autostart(name: &str) -> bool {
     r == 0 && size > 2
 }
 
+fn hive(machine: bool) -> HKEY {
+    if machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER }
+}
+
+/// A DWORD registry value (64-bit view); None if missing or not readable.
+pub fn reg_dword(machine: bool, path: &str, name: &str) -> Option<u32> {
+    let (mut v, mut size) = (0u32, 4u32);
+    let r = unsafe {
+        RegGetValueW(hive(machine), wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                     std::ptr::null_mut(), &mut v as *mut u32 as *mut c_void, &mut size)
+    };
+    (r == 0).then_some(v)
+}
+
+/// A string registry value; None if missing, empty or not readable.
+pub fn reg_string(machine: bool, path: &str, name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 4096];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(hive(machine), wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                     std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut size)
+    };
+    let s = String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]);
+    (r == 0 && !s.trim().is_empty()).then_some(s)
+}
+
+/// Value names of a registry key (Defender keeps its exclusions as names); empty if missing or access is denied.
+pub fn reg_names(machine: bool, path: &str) -> Vec<String> {
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(hive(machine), wide(path).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut key) } != 0 {
+        return vec![];
+    }
+    let mut out = vec![];
+    for i in 0.. {
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let r = unsafe { RegEnumValueW(key, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        if r != 0 { break }
+        out.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    unsafe { RegCloseKey(key) };
+    out
+}
+
+/// (SHA-1 thumbprint, subject) of the certificates in one registry certificate store. Only that physical store:
+/// "Root" for the current user is what was added to the user (any program can, no admin needed), not the merged view.
+pub fn certs(machine: bool, store: &str) -> Vec<(String, String)> {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let place = if machine { CERT_SYSTEM_STORE_LOCAL_MACHINE } else { CERT_SYSTEM_STORE_CURRENT_USER };
+    let name = wide(store);
+    let s = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, place | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG, name.as_ptr() as *const c_void) };
+    if s.is_null() {
+        return vec![];
+    }
+    let (mut out, mut c) = (vec![], std::ptr::null_mut());
+    loop {
+        c = unsafe { CertEnumCertificatesInStore(s, c) };
+        if c.is_null() { break }
+        let (mut hash, mut n) = ([0u8; 20], 20u32);
+        let mut subject = [0u16; 512];
+        unsafe {
+            CertGetCertificateContextProperty(c, CERT_SHA1_HASH_PROP_ID, hash.as_mut_ptr() as *mut c_void, &mut n);
+            let len = CertGetNameStringW(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), subject.as_mut_ptr(), 512) as usize;
+            out.push((hex::encode_upper(hash), String::from_utf16_lossy(&subject[..len.saturating_sub(1)])));
+        }
+    }
+    unsafe { CertCloseStore(s, 0) };
+    out
+}
+
 /// Expands %VARS% in a path (registry autostart entries use them).
 fn expand(s: &str) -> String {
     let src = wide(s);

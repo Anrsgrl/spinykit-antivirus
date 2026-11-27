@@ -1062,6 +1062,103 @@ pub fn scan_memory(programs: &BTreeMap<PathBuf, Vec<u32>>, sigs: &Sigs, stop: &A
 
 
 
+// --- system tampering malware leaves behind ------------------------------------------------
+
+// sites malware hides from (security updates, antivirus vendors) or fakes (sign-in, payments) via the hosts file
+const SECURITY_SITES: &[&str] = &["windowsupdate.com", "update.microsoft.com", "download.microsoft.com", "wdcp.microsoft.com",
+    "smartscreen.microsoft.com", "kaspersky.com", "norton.com", "symantec.com", "mcafee.com", "eset.com", "avast.com", "avg.com",
+    "bitdefender.com", "malwarebytes.com", "sophos.com", "trendmicro.com", "avira.com", "f-secure.com", "drweb.com",
+    "virustotal.com", "abuse.ch", "spinykit.com", "github.com", "githubusercontent.com"];
+const FAKED_SITES: &[&str] = &["google.com", "microsoft.com", "microsoftonline.com", "live.com", "outlook.com", "office.com",
+    "apple.com", "icloud.com", "paypal.com", "amazon.com", "facebook.com", "instagram.com", "steamcommunity.com", "binance.com"];
+
+fn site_of<'a>(host: &str, list: &[&'a str]) -> Option<&'a str> {
+    list.iter().find(|d| host == **d || host.ends_with(&format!(".{d}"))).copied()
+}
+
+/// Hosts file lines that block security sites, or send well-known sites and banks elsewhere. Blocking anything
+/// else (127.0.0.1 / 0.0.0.0 ad-block lists) is the user's choice.
+pub fn hosts_findings(text: &str, shown: &str) -> Vec<Finding> {
+    let mut out = vec![];
+    for (n, line) in text.lines().enumerate() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        let Some(ip) = words.next() else { continue };
+        let blocked = matches!(ip, "127.0.0.1" | "0.0.0.0" | "::1" | "::" | "::0");
+        for host in words.map(str::to_lowercase) {
+            let site = site_of(&host, SECURITY_SITES)
+                .or_else(|| (!blocked).then(|| site_of(&host, FAKED_SITES)).flatten())
+                .or_else(|| (!blocked && host.contains("bank")).then_some("bank"));
+            if site.is_some() {
+                // "line N": not a real file, so Quarantine can't take the hosts file itself away
+                out.push(finding("threat", format!("Hosts file redirects {host} to {ip}"), format!("{shown} line {}", n + 1)));
+            }
+        }
+    }
+    out
+}
+
+const POLICIES: &[(&str, &str, &str)] = &[
+    (r"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr", "Task Manager disabled by policy"),
+    (r"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools", "Registry Editor disabled by policy"),
+    (r"Software\Policies\Microsoft\Windows\System", "DisableCMD", "Command Prompt disabled by policy"),
+    (r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRun", "Run dialog disabled by policy"),
+    (r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoControlPanel", "Control Panel disabled by policy"),
+    (r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoFolderOptions", "Folder Options disabled by policy"),
+    (r"Software\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", "Microsoft Defender turned off by policy"),
+    (r"Software\Policies\Microsoft\Windows Defender", "DisableAntiVirus", "Microsoft Defender turned off by policy"),
+    (r"Software\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", "Defender real-time protection turned off by policy"),
+    (r"Software\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring", "Defender behaviour monitoring turned off by policy"),
+];
+
+/// Hosts file, policies, Defender exclusions, proxy and user root certificates. `user` prefixes every HKCU path
+/// and `user_root` names the user certificate store (tests point both at throwaway places).
+pub fn tamper_findings(hosts: &Path, user: &str, user_root: &str) -> Vec<Finding> {
+    let mut out = std::fs::read(hosts).map(|b| hosts_findings(&String::from_utf8_lossy(&b), &hosts.to_string_lossy())).unwrap_or_default();
+    for (machine, hive) in [(false, "HKCU"), (true, "HKLM")] {
+        let pre = if machine { "" } else { user };
+        for (key, value, name) in POLICIES {
+            let path = format!("{pre}{key}");
+            if sys::reg_dword(machine, &path, value).is_some_and(|v| v != 0) {
+                out.push(finding("suspicious", *name, format!(r"{hive}\{path}\{value}")));
+            }
+        }
+    }
+    // Defender exclusions: only readable as admin (skipped otherwise); policy-set ones are always readable
+    let home = dirs_home().to_string_lossy().to_lowercase();
+    let risky_place = |p: &str| {
+        let p = p.to_lowercase().trim_end_matches('\\').to_string();
+        p.len() <= 2 || p == home || p.starts_with(&format!("{home}\\")) || p.contains(r"\temp")
+    };
+    for base in [r"SOFTWARE\Microsoft\Windows Defender\Exclusions", r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"] {
+        for kind in ["Paths", "Processes", "Extensions"] {
+            for v in sys::reg_names(true, &format!(r"{base}\{kind}")) {
+                let ext = format!(".{}", v.trim_start_matches(['*', '.']).to_lowercase());
+                let bad = if kind == "Extensions" { EXEC_EXT.contains(&ext.as_str()) } else { risky_place(&v) };
+                if bad {
+                    out.push(finding("suspicious", format!("Microsoft Defender excludes {v}"), format!(r"HKLM\{base}\{kind}")));
+                }
+            }
+        }
+    }
+    let inet = format!(r"{user}Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    if sys::reg_dword(false, &inet, "ProxyEnable") == Some(1) {
+        if let Some(p) = sys::reg_string(false, &inet, "ProxyServer") {
+            out.push(finding("suspicious", format!("Web traffic goes through proxy {p}"), format!(r"HKCU\{inet}\ProxyServer")));
+        }
+    }
+    if let Some(p) = sys::reg_string(false, &inet, "AutoConfigURL") {
+        out.push(finding("suspicious", format!("Web traffic proxy script {p}"), format!(r"HKCU\{inet}\AutoConfigURL")));
+    }
+    // a root certificate only in the user's store lets its owner read that user's HTTPS traffic (MITM malware)
+    let machine: HashSet<String> = ["Root", "AuthRoot"].iter().flat_map(|s| sys::certs(true, s)).map(|c| c.0).collect();
+    for (thumb, subject) in sys::certs(false, user_root) {
+        if !machine.contains(&thumb) {
+            out.push(finding("suspicious", format!("Root certificate added for this user: {subject}"), format!("Certificate {thumb}")));
+        }
+    }
+    out
+}
+
 /// Autostart entries that run an unsigned program from a folder any program can write to (user profile,
 /// ProgramData, Temp): the classic way malware survives a reboot. Programs in Program Files need admin rights
 /// to place there and are left to the signature checks.
