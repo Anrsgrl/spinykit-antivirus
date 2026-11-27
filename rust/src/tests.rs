@@ -1036,3 +1036,19 @@ fn package_folders_and_weak_yara_rules_are_gentle() {
         t("threat", "Script: Deletes shadow copies (ransomware)", "loose.ps1"),
     ]);
 }
+
+#[test]
+fn notifications_are_capped_and_removable() {
+    let d = tmp();
+    let f = d.join("notifications.json");
+    for i in 0..4 {
+        store::add_notes(&f, &[serde_json::json!(["threat", format!("n{i}"), "x.exe"])], 3).unwrap();
+    }
+    let notes = store::read_json(&f);
+    let names: Vec<&str> = notes.as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["n1", "n2", "n3"]); // oldest dropped
+    store::remove_notes(&f, Some(&[notes[0]["id"].clone()])).unwrap();
+    assert_eq!(store::read_json(&f).as_array().unwrap().len(), 2);
+    store::remove_notes(&f, None).unwrap();
+    assert!(store::read_json(&f).as_array().unwrap().is_empty());
+}

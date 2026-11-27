@@ -32,7 +32,7 @@ use store::{data_dir, now, read_json, write_json};
 
 enum UserEvent {
     Js(String),
-    Show, // bring the window forward (real-time finding)
+    Attention, // flash the taskbar button; never restores or focuses the window
 }
 
 const SHIM: &str = r#"
@@ -63,6 +63,7 @@ struct App {
     busy: Mutex<()>, // one scan or update at a time
     stop: AtomicBool,
     settings: Mutex<Value>,
+    notes: Mutex<()>, // notifications.json is written from several threads
     proxy: Mutex<EventLoopProxy<UserEvent>>,
 }
 
@@ -87,6 +88,26 @@ impl App {
 
     fn save(&self) {
         let _ = write_json(&data_dir().join("settings.json"), &self.settings.lock().unwrap());
+    }
+
+    /// Something the user should see while the window may be minimized: a toast in the page, an entry on the
+    /// Notifications page, and a flashing taskbar button. A background-scan summary also plays the system sound.
+    fn alert(&self, items: Vec<Value>, summary: Option<String>) {
+        if !items.is_empty() {
+            self.js("realtime", &[json!(items)]);
+        }
+        let mut all = items;
+        if let Some(s) = &summary {
+            all.push(json!(["info", s, ""]));
+            unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40) }; // MB_ICONASTERISK
+        }
+        if all.is_empty() {
+            return;
+        }
+        let _lock = self.notes.lock().unwrap();
+        let _ = store::add_notes(&data_dir().join("notifications.json"), &all, 500);
+        self.js("notes", &[]);
+        self.send(UserEvent::Attention);
     }
 
     fn qdir() -> PathBuf {
@@ -145,10 +166,21 @@ impl App {
                 store::forget(&arg(0), &Self::qdir());
                 json!({"ok": true})
             }
-            "quick_scan" => self.start("quick".into()),
-            "full_scan" => self.start("full".into()),
+            "quick_scan" => self.start("quick".into(), arg(0) == "auto"),
+            "full_scan" => self.start("full".into(), arg(0) == "auto"),
+            "notes" => json!({"items": read_json(&data_dir().join("notifications.json")), "seen": self.settings.lock().unwrap()["notes_seen"]}),
+            "notes_seen" => {
+                self.settings.lock().unwrap()["notes_seen"] = json!(now());
+                self.save();
+                Value::Null
+            }
+            "notes_remove" => {
+                let _lock = self.notes.lock().unwrap();
+                let ids = args.first().and_then(Value::as_array).map(Vec::as_slice);
+                result(store::remove_notes(&data_dir().join("notifications.json"), ids).map(|_| json!({"ok": true})))
+            }
             "choose_and_scan" => match rfd::FileDialog::new().pick_folder() {
-                Some(dir) => self.start(dir.to_string_lossy().into()),
+                Some(dir) => self.start(dir.to_string_lossy().into(), false),
                 None => json!(false),
             },
             "stop" => {
@@ -169,14 +201,15 @@ impl App {
         self.js("updated", &[self.info(), json!(error)]);
     }
 
-    fn start(self: &Arc<Self>, what: String) -> Value {
+    /// `auto`: started by the daily/weekly schedule; its findings and a summary go to Notifications.
+    fn start(self: &Arc<Self>, what: String, auto: bool) -> Value {
         self.stop.store(false, Relaxed);
         let app = self.clone();
-        std::thread::spawn(move || app.run(&what));
+        std::thread::spawn(move || app.run(&what, auto));
         json!(true)
     }
 
-    fn run(&self, what: &str) {
+    fn run(&self, what: &str, auto: bool) {
         self.sigs(); // wait for the first load
         let _busy = self.busy.lock().unwrap();
         // manual scans add ClamAV's body/logical rules; they are dropped again when the scan ends
@@ -216,6 +249,11 @@ impl App {
         let cache = Cache::open(&data_dir().join("cache.redb"));
         let ignored = store::load_ignore(&data_dir().join("ignore.json"));
         let mut flagged = HashSet::new();
+        let got = std::cell::RefCell::new(vec![]); // findings, for Notifications when `auto`
+        let emit = |kind: &str, name: &str, path: &str| {
+            self.js("finding", &[json!(kind), json!(name), json!(path)]);
+            got.borrow_mut().push(json!([kind, name, path]));
+        };
         engine::scan(paths, &sigs, cache.as_ref(), &ignored, &self.stop,
             |p, sha1| {
                 n += 1;
@@ -229,13 +267,13 @@ impl App {
             },
             |f| {
                 flagged.insert(f.path.clone());
-                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+                emit(f.kind, &f.name, &f.path);
             });
         if let Some(t) = tasks.and_then(|t| t.join().ok()) {
             let files: Vec<PathBuf> = t.iter().flat_map(|e| sys::files_in_command(&e.command)).collect();
             engine::scan(files.into_iter(), &sigs, cache.as_ref(), &ignored, &self.stop, |_, _| {}, |f| {
                 flagged.insert(f.path.clone());
-                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+                emit(f.kind, &f.name, &f.path);
             });
             persist.extend(t);
         }
@@ -246,13 +284,13 @@ impl App {
             .chain(engine::persistence_findings(&persist, &ignored)).chain(tamper);
         for f in autostart_found {
             if !flagged.contains(&f.path) {
-                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+                emit(f.kind, &f.name, &f.path);
             }
         }
         if !progs.is_empty() && !self.stop.load(Relaxed) {
             self.js("progress", &[json!(n), json!("Scanning memory of running programs…")]);
             for f in engine::scan_memory(&progs, &sigs, &self.stop) {
-                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+                emit(f.kind, &f.name, &f.path);
             }
         }
         if self.setting("cloud") && !programs.is_empty() && !self.stop.load(Relaxed) {
@@ -261,7 +299,7 @@ impl App {
                 Ok(bad) => {
                     for (sha1, source) in bad {
                         if let Some(p) = programs.get(&sha1).filter(|p| !flagged.contains(*p)) {
-                            self.js("finding", &[json!("threat"), json!(format!("Cloud: flagged by {source}")), json!(p)]);
+                            emit("threat", &format!("Cloud: flagged by {source}"), p);
                         }
                     }
                 }
@@ -275,6 +313,16 @@ impl App {
         }
         let stopped = self.stop.load(Relaxed).then_some("stopped");
         self.js("done", &[json!(n), json!(stopped)]);
+        if auto {
+            let items = got.into_inner();
+            let threats = items.iter().filter(|i| i[0] == "threat").count();
+            let label = if what == "quick" { "Daily quick scan" } else { "Weekly full scan" };
+            let end = if stopped.is_some() { "stopped" } else { "finished" };
+            let summary = format!("{label} {end}: {n} files, {threats} threats, {} suspicious", items.len() - threats);
+            // findings go to Notifications without a second toast: the scan page already lists them
+            let _ = { let _lock = self.notes.lock().unwrap(); store::add_notes(&data_dir().join("notifications.json"), &items, 500) };
+            self.alert(vec![], Some(summary));
+        }
     }
 
     /// Real-time: Windows reports every change in the watched folders and a file is checked once it stops changing.
@@ -360,8 +408,7 @@ impl App {
                 }
                 if !found.is_empty() {
                     let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
-                    self.js("realtime", &[json!(list)]);
-                    self.send(UserEvent::Show);
+                    self.alert(list, None);
                 }
             }
         }
@@ -397,8 +444,7 @@ impl App {
                     && store::quarantine(&exe.to_string_lossy(), &found[0].name, &Self::qdir()).is_ok();
                 let note = if moved { " (process stopped, file quarantined)" } else if stopped { " (process stopped)" } else { "" };
                 let list: Vec<Value> = found.iter().map(|f| json!([f.kind, format!("{}{note}", f.name), f.path])).collect();
-                self.js("realtime", &[json!(list)]);
-                self.send(UserEvent::Show);
+                self.alert(list, None);
             }
         }
     }
@@ -419,11 +465,9 @@ impl App {
                 let ignored = store::load_ignore(&data_dir().join("ignore.json"));
                 let mut found = engine::drive_findings(&root);
                 engine::scan(engine::drive_files(&root), &sigs, None, &ignored, &AtomicBool::new(false), |_, _| {}, |f| found.push(f));
-                if !found.is_empty() {
-                    let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
-                    self.js("realtime", &[json!(list)]);
-                    self.send(UserEvent::Show);
-                }
+                let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
+                let threats = found.iter().filter(|f| f.kind == "threat").count();
+                self.alert(list, Some(format!("USB drive {} checked: {threats} threats, {} suspicious", root.display(), found.len() - threats)));
             }
         }
     }
@@ -441,8 +485,7 @@ impl App {
             }
             None => decoy.to_string_lossy().into(),
         };
-        self.js("realtime", &[json!([["threat", name, path]])]);
-        self.send(UserEvent::Show);
+        self.alert(vec![json!(["threat", name, path])], None);
     }
 }
 
@@ -505,7 +548,7 @@ fn main() -> wry::Result<()> {
     }
     let app = Arc::new(App {
         sigs: Mutex::new(None), loaded: Condvar::new(), busy: Mutex::new(()), stop: AtomicBool::new(false),
-        settings: Mutex::new(settings), proxy: Mutex::new(event_loop.create_proxy()),
+        settings: Mutex::new(settings), notes: Mutex::new(()), proxy: Mutex::new(event_loop.create_proxy()),
     });
     let _ = std::fs::remove_file(data_dir().join("cache.json")); // old Python in-RAM cache
     {
@@ -567,7 +610,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::Js(code)) => {
                 let _ = webview.evaluate_script(&code);
             }
-            Event::UserEvent(UserEvent::Show) => {
+            Event::UserEvent(UserEvent::Attention) => {
                 // never pop over what the user is doing (a film, a game): only flash the taskbar button
                 if !window.is_focused() {
                     window.request_user_attention(Some(tao::window::UserAttentionType::Informational));

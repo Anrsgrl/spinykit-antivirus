@@ -181,6 +181,19 @@
   .empty { margin: auto; text-align: center; color: var(--muted-fg); }
   .empty img { width: 150px; opacity: .9; animation: float 6s ease-in-out infinite; }
 
+  /* notifications view: background findings and scan summaries */
+  #nView { padding: 26px 48px 24px; display: flex; flex-direction: column; }
+  #nView h1 { font-size: 34px; }
+  nav small.new { color: var(--primary); border-color: rgb(232 178 104 / .5); }
+  .nbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; }
+  .nbar .btn { height: 36px; font-size: 13px; border-radius: 10px; }
+  .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; margin-right: 8px; cursor: pointer; }
+  .check { width: 18px; height: 18px; accent-color: var(--primary); cursor: pointer; }
+  .qitem.nitem { grid-template-columns: 18px 40px minmax(0, 1fr); }
+  .nitem .qicon { width: 40px; height: 40px; color: var(--c); background: color-mix(in oklab, var(--c) 8%, transparent); border-color: color-mix(in oklab, var(--c) 18%, transparent); }
+  .nitem:hover { border-color: color-mix(in oklab, var(--c) 30%, transparent); }
+  .nitem .meta .r { color: var(--c); }
+
   /* toast (real-time detections, errors) */
   .toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 10px; z-index: 10; width: 360px; }
   .toast {
@@ -205,6 +218,7 @@
     <nav>
       <a class="on" data-view="scanView">Scan</a>
       <a data-view="qView">Quarantine <small id="qCount">0</small></a>
+      <a data-view="nView" title="What real-time, USB and scheduled scans found while you were away">Notifications <small id="nCount">0</small></a>
       <a id="upd" title="Download the latest signatures">Updates <small id="updTag">–</small></a>
       <a class="soon">Pro <small>soon</small></a>
     </nav>
@@ -266,6 +280,20 @@
   <div class="qlist" id="qlist"></div>
 </section>
 
+<section class="view hidden" id="nView">
+  <p class="eyebrow">Notifications</p>
+  <h1>Found while you <em style="font-style:normal;color:var(--primary)">weren't looking</em></h1>
+  <p class="sub">Real-time protection, USB drives and scheduled scans collect here without opening the window. Quarantine or ignore them in one go.</p>
+  <div class="nbar">
+    <label><input type="checkbox" class="check" id="nAll">Select all</label>
+    <button class="btn danger" id="nQsel">Quarantine selected</button>
+    <button class="btn ghost" id="nQall">Quarantine all</button>
+    <button class="btn ghost" id="nIsel">Ignore selected</button>
+    <button class="btn ghost" id="nClear">Clear</button>
+  </div>
+  <div class="qlist" id="nlist"></div>
+</section>
+
 <div class="toasts" id="toasts"></div>
 
 <template id="qtpl">
@@ -273,6 +301,14 @@
     <div class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
     <div><b></b><div class="meta"><span class="r"></span> · <span class="p"></span></div></div>
     <div class="row"><button class="res">Restore</button><button class="del">Delete</button></div>
+  </div>
+</template>
+
+<template id="ntpl">
+  <div class="qitem nitem">
+    <input type="checkbox" class="check">
+    <div class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg></div>
+    <div><b></b><div class="meta"><span class="r"></span> · <span class="p"></span></div></div>
   </div>
 </template>
 
@@ -469,6 +505,7 @@
     v.classList.add('enter');
     requestAnimationFrame(() => requestAnimationFrame(() => v.classList.remove('enter')));
     if (id === 'qView') renderQuarantine(await api().quarantine_list());
+    if (id === 'nView') loadNotes();
   }
 
   function renderQuarantine(items) {
@@ -499,6 +536,65 @@
     }
   }
 
+  // Notifications: stored by the engine (notifications.json), newest first here
+  let notes = [];
+  async function loadNotes() {
+    const r = await api().notes();
+    notes = (r.items || []).slice().reverse();
+    const open = !$('nView').classList.contains('hidden');
+    if (open) api().notes_seen();
+    const unread = open ? 0 : notes.filter(n => n.time > (r.seen || 0)).length;
+    $('nCount').textContent = unread || notes.length;
+    $('nCount').classList.toggle('new', unread > 0);
+    if (open) renderNotes();
+  }
+
+  function renderNotes() {
+    const list = $('nlist');
+    list.innerHTML = '';
+    $('nAll').checked = false;
+    for (const id of ['nQsel', 'nQall', 'nIsel', 'nClear']) $(id).disabled = !notes.length;
+    if (!notes.length) {
+      list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>No notifications. Puff kept watch and saw nothing.</p></div>';
+      return;
+    }
+    const color = { threat: 'var(--red)', suspicious: 'var(--primary)', info: 'var(--mint)' };
+    for (const n of notes) {
+      const el = $('ntpl').content.firstElementChild.cloneNode(true);
+      el.style.setProperty('--c', color[n.kind] || 'var(--primary)');
+      const [file, ...inner] = (n.path || '').split(' > ');
+      el.querySelector('b').textContent = n.path ? [file.split(/[\\/]/).pop(), ...inner].join(' > ') : n.name;
+      el.querySelector('.r').textContent = n.path ? n.name : 'scan';
+      el.querySelector('.p').textContent = `${n.path ? n.path + ' · ' : ''}${new Date(n.time * 1000).toLocaleString()}`;
+      el.title = n.path || n.name;
+      el.querySelector('input').dataset.id = n.id;
+      list.append(el);
+    }
+  }
+
+  const picked = () => {
+    const ids = [...$('nlist').querySelectorAll('input:checked')].map(c => c.dataset.id);
+    return notes.filter(n => ids.includes(n.id));
+  };
+
+  // Quarantine or ignore notes (one call per file; an archive member moves its archive), then drop every note
+  // about the files that were handled.
+  async function noteAct(items, how) {
+    const files = new Set(), errors = [];
+    for (const n of items.filter(n => n.kind !== 'info' && n.path)) {
+      const file = n.path.split(' > ')[0];
+      if (files.has(file)) continue;
+      const res = how === 'q' ? await api().quarantine(n.path, n.name) : await api().ignore(n.path);
+      if (res.ok) { files.add(file); if (how === 'q') $('qCount').textContent = res.count; }
+      else errors.push(`${file}: ${res.error}`);
+    }
+    const ids = notes.filter(n => n.path && files.has(n.path.split(' > ')[0])).map(n => n.id);
+    if (ids.length) await api().notes_remove(ids);
+    if (errors.length) toast(`Could not handle ${plural(errors.length, 'file')}`, errors.join(' · '), [], 'info');
+    else if (files.size) toast(`${plural(files.size, 'file')} ${how === 'q' ? 'quarantined' : 'ignored'}`, [...files].join(' · '), [], 'info');
+    loadNotes();
+  }
+
   $('head').innerHTML = TEXT.idle[0];
   $('sub').textContent = TEXT.idle[1];
   window.addEventListener('pywebviewready', async () => {
@@ -510,14 +606,27 @@
     $('stop').onclick = () => api().stop();
     $('qall').onclick = quarantineAll;
     $('upd').onclick = update;
+    $('nAll').onchange = e => { for (const c of $('nlist').querySelectorAll('input')) c.checked = e.target.checked; };
+    $('nQsel').onclick = () => noteAct(picked(), 'q');
+    $('nQall').onclick = () => noteAct(notes, 'q');
+    $('nIsel').onclick = () => noteAct(picked(), 'i');
+    $('nClear').onclick = async () => { await api().notes_remove(null); loadNotes(); };
+    ui.notes = loadNotes;
+    loadNotes();
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
     if (info.stale) update();                 // signatures older than a day, or never downloaded
-    if (info.due) $('quick').click();          // daily quick scan
-    else if (info.weekly_due) $('full').click(); // weekly full scan
+    // scheduled scans: their findings and a summary (with a sound) also land in Notifications
+    const auto = what => start(() => what === 'quick' ? api().quick_scan('auto') : api().full_scan('auto'), what);
+    if (info.due) auto('quick');            // daily quick scan
+    else if (info.weekly_due) auto('full'); // weekly full scan
     // the app often stays open for days (started with Windows): look again every 10 minutes
-    setInterval(async () => { if (!$('full').disabled && (await api().info()).weekly_due) $('full').click(); }, 600000);
+    setInterval(async () => {
+      if ($('full').disabled) return;
+      const i = await api().info();
+      if (i.due) auto('quick'); else if (i.weekly_due) auto('full');
+    }, 600000);
   });
 </script>
 </body>
