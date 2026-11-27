@@ -22,8 +22,11 @@ impl Drop for Tmp {
 }
 
 fn tmp() -> Tmp {
+    // the clock alone repeats when parallel tests ask at the same moment, and one test's cleanup then deletes another's files
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let d = std::env::temp_dir().join(format!("spiny-test-{}-{n}", std::process::id()));
+    let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("spiny-test-{}-{n}-{k}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     Tmp(d)
 }

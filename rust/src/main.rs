@@ -378,9 +378,9 @@ impl App {
             if new.is_empty() || !self.setting("realtime") {
                 continue;
             }
-            // a program from the user's folders not seen before gets ClamAV's body rules, as in the file watcher
-            let deep = new.iter().any(|(_, p)| p.starts_with(&home) && !seen.contains_key(p)) && data_dir().join("clam.yrx").exists();
-            let sigs = if deep { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
+            // light signatures only: checking must not wait ~2 s (and ~1 GB) for ClamAV's body rules while the program
+            // already runs; files reaching the watched folders got those rules from the file watcher when they arrived
+            let sigs = self.sigs();
             let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
             for (pid, exe) in new {
