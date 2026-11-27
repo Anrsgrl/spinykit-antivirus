@@ -525,7 +525,15 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
     }
     hits.extend(pe_score(data, &sections).map(|f| format!("~{f}")));
     if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
-        hits.extend(crate::script::check(data));
+        let payloads = crate::script::payloads(data);
+        hits.extend(crate::script::check_with(data, &payloads));
+        // one YARA pass over all payloads: minified JS has hundreds of strings that merely look like base64
+        if !payloads.is_empty() {
+            let all = payloads.join(&b"\n"[..]);
+            let found: Vec<String> = yara_names(scanner, &all).into_iter().filter(|h| !h.starts_with('~') && !hits.contains(h))
+                .map(|h| format!("{h} (decoded)")).collect();
+            hits.extend(found);
+        }
     }
     hits.extend(crate::docs::check(data));
     hits
