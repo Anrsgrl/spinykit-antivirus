@@ -327,16 +327,22 @@ pub fn files_in_command(cmd: &str) -> Vec<PathBuf> {
 }
 
 /// Programs started by the Run/RunOnce registry keys (current user and machine, 64- and 32-bit views).
-pub fn autostart_files() -> Vec<PathBuf> {
-    let keys = [
-        (HKEY_CURRENT_USER, RUN_KEY), (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
-        (HKEY_LOCAL_MACHINE, RUN_KEY), (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
-        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
-    ];
+const AUTOSTART_KEYS: [(&str, &str); 5] = [
+    ("HKCU", RUN_KEY), ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+    ("HKLM", RUN_KEY), ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+    ("HKLM", r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
+];
+
+fn hive(root: &str) -> HKEY {
+    if root == "HKCU" { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE }
+}
+
+/// (hive, key, value name, command) of every Run/RunOnce autostart entry.
+pub fn autostart_entries() -> Vec<(&'static str, &'static str, String, String)> {
     let mut out = vec![];
-    for (root, path) in keys {
+    for (root, path) in AUTOSTART_KEYS {
         let mut key: HKEY = std::ptr::null_mut();
-        if unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut key) } != 0 {
+        if unsafe { RegOpenKeyExW(hive(root), wide(path).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut key) } != 0 {
             continue;
         }
         for i in 0.. {
@@ -346,11 +352,36 @@ pub fn autostart_files() -> Vec<PathBuf> {
             if r == 259 { break } // ERROR_NO_MORE_ITEMS
             if r != 0 || !(kind == REG_SZ || kind == REG_EXPAND_SZ) { continue }
             let w: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
-            out.extend(files_in_command(&String::from_utf16_lossy(&w)));
+            out.push((root, path, String::from_utf16_lossy(&name[..nlen as usize]), String::from_utf16_lossy(&w)));
         }
         unsafe { RegCloseKey(key) };
     }
     out
+}
+
+pub fn autostart_files() -> Vec<PathBuf> {
+    autostart_entries().iter().flat_map(|e| files_in_command(&e.3)).collect()
+}
+
+/// Deletes the Run/RunOnce entries that start `file`; returns them so they can be put back.
+pub fn remove_autostart_of(file: &Path) -> Vec<(String, String, String, String)> {
+    let mut removed = vec![];
+    for (root, path, name, cmd) in autostart_entries() {
+        if files_in_command(&cmd).iter().any(|f| f.to_string_lossy().eq_ignore_ascii_case(&file.to_string_lossy())) {
+            let mut key: HKEY = std::ptr::null_mut();
+            let ok = unsafe { RegOpenKeyExW(hive(root), wide(path).as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key) } == 0
+                && unsafe { RegDeleteValueW(key, wide(&name).as_ptr()) } == 0; // HKLM needs admin: then it stays
+            if !key.is_null() { unsafe { RegCloseKey(key) }; }
+            if ok { removed.push((root.to_string(), path.to_string(), name, cmd)) }
+        }
+    }
+    removed
+}
+
+/// Puts back an entry removed by remove_autostart_of.
+pub fn add_autostart(root: &str, path: &str, name: &str, cmd: &str) {
+    let w = wide(cmd);
+    unsafe { RegSetKeyValueW(hive(root), wide(path).as_ptr(), wide(name).as_ptr(), REG_SZ, w.as_ptr() as *const c_void, (w.len() * 2) as u32) };
 }
 
 /// Where Windows really keeps Downloads, Desktop and Startup (users often move Downloads to another drive).

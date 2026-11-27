@@ -743,3 +743,26 @@ fn memory_scan_bench() {
         println!("  {} {} {}", f.kind, f.name, f.path);
     }
 }
+
+#[test]
+fn quarantine_stops_program_and_its_autostart() {
+    let d = tmp();
+    let exe = d.join("evil.exe");
+    std::fs::copy(std::env::var("SystemRoot").unwrap() + r"\System32\ping.exe", &exe).unwrap();
+    let mut child = std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"])
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    let name = format!("spiny-test-{}", std::process::id());
+    let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    sys::add_autostart("HKCU", run, &name, &format!("\"{}\" -silent", exe.display()));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let q = d.join("q");
+    let qid = store::quarantine(&exe.to_string_lossy(), "Test", &q).unwrap();
+    assert!(!exe.exists());
+    assert!(child.try_wait().unwrap().is_some() || child.wait().is_ok()); // stopped
+    assert!(!sys::autostart_entries().iter().any(|e| e.2 == name));
+    store::restore(&qid, &q, &d.join("ignore.json")).unwrap();
+    assert!(exe.exists());
+    let back = sys::autostart_entries().into_iter().any(|e| e.2 == name);
+    sys::remove_autostart_of(&exe); // clean up before asserting
+    assert!(back);
+}

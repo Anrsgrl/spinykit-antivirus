@@ -45,14 +45,26 @@ pub fn quarantine(path: &str, reason: &str, qdir: &Path) -> io::Result<String> {
     let size = data.len();
     scramble(&mut data);
     std::fs::write(qdir.join(format!("{qid}.bin")), &data)?;
+    // a running copy would keep the file locked and do harm: stop it (only processes that are this very file)
+    let me = std::process::id();
+    for (exe, pids) in crate::sys::running_programs() {
+        if exe.to_string_lossy().eq_ignore_ascii_case(real) {
+            pids.into_iter().filter(|&p| p != me).for_each(|p| { crate::sys::kill(p); });
+        }
+    }
+    // so it doesn't come back after a restart; kept to put back on restore (or now, if the move fails)
+    let autostart = crate::sys::remove_autostart_of(Path::new(real));
     if std::fs::remove_file(real).is_err() {
+        for (root, key, name, cmd) in &autostart {
+            crate::sys::add_autostart(root, key, name, cmd);
+        }
         // in use or no permission: keep the original, drop our copy
         let _ = std::fs::remove_file(qdir.join(format!("{qid}.bin")));
         let name = Path::new(real).file_name().unwrap_or_default().to_string_lossy();
         return Err(io::Error::other(format!("Could not move {name}: close any program using it and try again")));
     }
     write_json(&qdir.join(format!("{qid}.json")),
-               &json!({"path": real, "reason": reason, "time": now(), "size": size, "sha256": digest}))?;
+               &json!({"path": real, "reason": reason, "time": now(), "size": size, "sha256": digest, "autostart": autostart}))?;
     Ok(qid)
 }
 
@@ -87,6 +99,11 @@ pub fn restore(qid: &str, qdir: &Path, ignore_file: &Path) -> io::Result<String>
     let mut data = std::fs::read(qdir.join(format!("{qid}.bin")))?;
     scramble(&mut data);
     std::fs::write(&target, data)?;
+    for e in meta["autostart"].as_array().into_iter().flatten() {
+        if let (Some(root), Some(key), Some(name), Some(cmd)) = (e[0].as_str(), e[1].as_str(), e[2].as_str(), e[3].as_str()) {
+            crate::sys::add_autostart(root, key, name, cmd);
+        }
+    }
     add_ignore(sha, ignore_file)?;
     forget(qid, qdir);
     Ok(target.to_string_lossy().to_string())
