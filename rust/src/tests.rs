@@ -472,3 +472,31 @@ fn known_folders_exist() {
     assert!(dl.is_absolute() && desk.is_absolute() && startup.ends_with("Startup"), "{dl:?} {desk:?} {startup:?}");
 }
 
+
+/// Matches of a YARA source file (SPINY_YAR) on signed programs in System32 and Program Files, per rule.
+/// Run by hand: SPINY_YAR=rules.yar cargo test --release yara_noise -- --ignored --nocapture
+#[test]
+#[ignore]
+fn yara_noise() {
+    let t = std::time::Instant::now();
+    let (rules, skipped) = update::compile_rules(&std::fs::read_to_string(std::env::var("SPINY_YAR").unwrap()).unwrap());
+    println!("{} rules ({skipped} skipped), compiled in {:?}", rules.iter().len(), t.elapsed());
+    let mut scanner = yara_x::Scanner::new(&rules);
+    let (mut counts, mut n, t) = (BTreeMap::new(), 0, std::time::Instant::now());
+    for dir in [r"C:\Windows\System32", r"C:\Program Files"] {
+        for e in walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+            if e.metadata().map_or(true, |m| m.len() > 32 << 20) { continue }
+            let Ok(data) = std::fs::read(e.path()) else { continue };
+            n += 1;
+            if let Ok(r) = scanner.scan(&data) {
+                for m in r.matching_rules() {
+                    let c = counts.entry(m.identifier().to_string()).or_insert((0, String::new()));
+                    c.0 += 1;
+                    if c.0 == 1 { c.1 = e.path().display().to_string() }
+                }
+            }
+        }
+    }
+    println!("{n} files in {:?}, {} rules matched", t.elapsed(), counts.len());
+    for (k, (c, ex)) in counts { println!("{c:>6} {k}: {ex}") }
+}
