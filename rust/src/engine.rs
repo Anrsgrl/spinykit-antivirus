@@ -1,0 +1,774 @@
+//! Scan engine: known-malware hashes, ClamAV hash/section signatures, YARA-X rules, PE traits and heuristics.
+//! Files never leave the device. Memory stays flat: paths stream through a bounded channel and the
+//! per-file cache lives on disk (redb), so a full-disk scan costs about the same RAM as a folder scan.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use md5::Md5;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::store::data_dir;
+use crate::sys;
+
+pub const MAX_BYTES: u64 = 64 << 20; // YARA and archive members above this size are skipped
+const ARCHIVE_BUDGET: u64 = 256 << 20; // max bytes unpacked per archive (zip-bomb guard)
+const MAX_DEPTH: u32 = 2; // archives inside archives are opened this deep
+
+pub const EXEC_EXT: &[&str] = &[".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".jar", ".lnk", ".sys"];
+// what a user double-clicks; "report.pdf.dll" is a normal library name, not a trick
+const LAUNCH_EXT: &[&str] = &[".exe", ".msi", ".scr", ".com", ".pif", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".jar", ".lnk"];
+const DOC_EXT: &[&str] = &[".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".mp3", ".mp4", ".zip", ".rar"];
+const ARCHIVE_EXT: &[&str] = &[".zip", ".jar", ".apk"];
+const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotm", ".xltm"];
+const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz"];
+// YARA only runs on types that can carry code; skipping photos/videos makes the first scan several times faster
+const YARA_EXTRA: &[&str] = &[".doc", ".xls", ".ppt", ".rtf", ".pdf", ".htm", ".html", ".svg", ".wsf", ".chm", ".one",
+                              ".iso", ".img", ".py", ".sh", ".so", ".dylib", ".elf", ".bin", ".dat", ".tmp", ""];
+const MAGIC: &[&[u8]] = &[b"MZ", b"\x7fELF", b"%PDF", b"\xd0\xcf\x11\xe0", b"{\\rtf", b"#!", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"];
+
+pub fn ext_of(name: &str) -> String {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    match base.rfind('.') {
+        Some(i) if i > 0 => base[i..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn wants_yara(ext: &str, data: &[u8]) -> bool {
+    EXEC_EXT.contains(&ext) || OFFICE_X.contains(&ext) || YARA_EXTRA.contains(&ext) || MAGIC.iter().any(|m| data.starts_with(m))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Finding {
+    pub kind: &'static str, // "threat" or "suspicious"
+    pub name: String,
+    pub path: String,
+}
+
+fn finding(kind: &'static str, name: impl Into<String>, path: impl Into<String>) -> Finding {
+    Finding { kind, name: name.into(), path: path.into() }
+}
+
+// --- known-malware SHA-256 list --------------------------------------------
+
+/// Sorted 32-byte keys: 165k hashes cost ~5 MB. Only hashes with a name keep a string.
+#[derive(Default)]
+pub struct Known {
+    sorted: Vec<[u8; 32]>,
+    names: HashMap<[u8; 32], String>,
+}
+
+impl Known {
+    pub fn parse(text: &str) -> Known {
+        let mut k = Known::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let (h, name) = line.split_once(' ').unwrap_or((line, ""));
+            let mut key = [0u8; 32];
+            if h.len() == 64 && hex::decode_to_slice(h, &mut key).is_ok() {
+                k.sorted.push(key);
+                if !name.trim().is_empty() {
+                    k.names.insert(key, name.trim().to_string());
+                }
+            }
+        }
+        k.sorted.sort_unstable();
+        k.sorted.dedup();
+        k
+    }
+
+    pub fn insert(&mut self, sha256: &str, name: &str) {
+        let mut key = [0u8; 32];
+        if hex::decode_to_slice(sha256, &mut key).is_ok() {
+            if let Err(i) = self.sorted.binary_search(&key) {
+                self.sorted.insert(i, key);
+            }
+            self.names.insert(key, name.to_string());
+        }
+    }
+
+    pub fn get(&self, sha256: &str) -> Option<&str> {
+        let mut key = [0u8; 32];
+        hex::decode_to_slice(sha256, &mut key).ok()?;
+        self.sorted.binary_search(&key).ok()?;
+        Some(self.names.get(&key).map_or("Known malware", |s| s.as_str()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.sorted.len()
+    }
+}
+
+// --- ClamAV (hash-based part) -------------------------------------------------
+// main.cvd + daily.cvd hold ~540k whole-file hashes and ~2.7M PE-section hashes, kept on disk as sorted
+// fixed-size records and binary-searched through mmap, so millions of signatures cost almost no RAM.
+// Body/logical signatures (.ndb/.ldb) need ClamAV's own engine and are not used.
+
+struct SigTable {
+    mm: Option<memmap2::Mmap>,
+    rec: usize,
+    keylen: usize,
+}
+
+impl SigTable {
+    fn open(path: &Path, keylen: usize) -> io::Result<SigTable> {
+        let f = File::open(path)?;
+        let mm = if f.metadata()?.len() > 0 { Some(unsafe { memmap2::Mmap::map(&f)? }) } else { None };
+        Ok(SigTable { mm, rec: keylen + 4, keylen })
+    }
+
+    fn len(&self) -> usize {
+        self.mm.as_ref().map_or(0, |m| m.len() / self.rec)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<u32> {
+        let mm = self.mm.as_ref()?;
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if &mm[mid * self.rec..mid * self.rec + self.keylen] < key { lo = mid + 1 } else { hi = mid }
+        }
+        let r = lo * self.rec;
+        (lo < self.len() && &mm[r..r + self.keylen] == key)
+            .then(|| u32::from_le_bytes(mm[r + self.keylen..r + self.rec].try_into().unwrap()))
+    }
+}
+
+pub struct Clam {
+    folder: PathBuf,
+    sha256: SigTable,
+    md5: SigTable,
+    sect: SigTable,
+    fp: HashSet<String>,
+    names: OnceLock<Vec<String>>, // only needed when something is found
+}
+
+impl Clam {
+    pub fn open(folder: &Path) -> io::Result<Clam> {
+        Ok(Clam {
+            folder: folder.to_path_buf(),
+            sha256: SigTable::open(&folder.join("sha256.bin"), 32)?,
+            md5: SigTable::open(&folder.join("md5.bin"), 16)?,
+            sect: SigTable::open(&folder.join("sect.bin"), 20)?,
+            fp: std::fs::read_to_string(folder.join("fp.txt"))?.split_whitespace().map(String::from).collect(),
+            names: OnceLock::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.sha256.len() + self.md5.len() + self.sect.len()
+    }
+
+    fn name(&self, id: u32) -> String {
+        let names = self.names.get_or_init(|| {
+            std::fs::read_to_string(self.folder.join("names.txt")).unwrap_or_default().split('\n').map(String::from).collect()
+        });
+        names.get(id as usize).cloned().unwrap_or_else(|| "Unknown".into())
+    }
+
+    /// ClamAV's own false-positive list.
+    fn trusted(&self, sha256: &str, md5: &str) -> bool {
+        self.fp.contains(sha256) || self.fp.contains(md5)
+    }
+
+    fn lookup(&self, sha256: &str, md5: &str) -> Vec<String> {
+        let a = hex::decode(sha256).ok().and_then(|k| self.sha256.get(&k));
+        let b = hex::decode(md5).ok().and_then(|k| self.md5.get(&k));
+        let mut ids: Vec<u32> = a.into_iter().chain(b).collect();
+        ids.dedup();
+        ids.into_iter().map(|i| self.name(i)).collect()
+    }
+
+    fn section(&self, size: u32, raw: &[u8]) -> Option<String> {
+        let mut key = size.to_be_bytes().to_vec();
+        key.extend_from_slice(&Md5::digest(raw));
+        self.sect.get(&key).map(|i| self.name(i))
+    }
+}
+
+/// Turns main.cvd + daily.cvd (512-byte header + tar.gz) into the sorted tables Clam reads.
+pub fn build_clam_index(cvd_dir: &Path, out: &Path) -> io::Result<usize> {
+    let (mut names, mut ids) = (Vec::<String>::new(), HashMap::<String, u32>::new());
+    let (mut sha, mut md, mut sect) = (Vec::<[u8; 36]>::new(), Vec::<[u8; 20]>::new(), Vec::<[u8; 24]>::new());
+    let mut fp = std::collections::BTreeSet::new();
+    let mut nid = |name: &str| -> [u8; 4] {
+        let next = names.len() as u32;
+        let id = *ids.entry(name.to_string()).or_insert_with(|| { names.push(name.to_string()); next });
+        id.to_le_bytes()
+    };
+    for cvd in ["main.cvd", "daily.cvd"] {
+        let mut f = File::open(cvd_dir.join(cvd))?;
+        f.seek(io::SeekFrom::Start(512))?;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let kind = entry.path()?.to_string_lossy().rsplit('.').next().unwrap_or("").to_string();
+            if !["hdb", "hdu", "hsb", "hsu", "mdb", "mdu", "fp", "sfp"].contains(&kind.as_str()) {
+                continue;
+            }
+            let mut text = String::new();
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw)?;
+            text.push_str(&String::from_utf8_lossy(&raw));
+            for line in text.lines() {
+                let p: Vec<&str> = line.trim().split(':').collect();
+                if p.len() < 3 || line.starts_with('#') {
+                    continue;
+                }
+                let mut rec = [0u8; 36];
+                match kind.as_str() {
+                    "fp" | "sfp" => { fp.insert(p[0].to_lowercase()); }
+                    "mdb" | "mdu" => {
+                        if let (Ok(size), true) = (p[0].parse::<u32>(), p[1].len() == 32) {
+                            if hex::decode_to_slice(p[1], &mut rec[4..20]).is_ok() {
+                                rec[..4].copy_from_slice(&size.to_be_bytes());
+                                rec[20..24].copy_from_slice(&nid(p[2]));
+                                sect.push(rec[..24].try_into().unwrap());
+                            }
+                        }
+                    }
+                    _ if p[0].len() == 64 => {
+                        if hex::decode_to_slice(p[0], &mut rec[..32]).is_ok() {
+                            rec[32..].copy_from_slice(&nid(p[2]));
+                            sha.push(rec);
+                        }
+                    }
+                    _ if p[0].len() == 32 => {
+                        if hex::decode_to_slice(p[0], &mut rec[..16]).is_ok() {
+                            rec[16..20].copy_from_slice(&nid(p[2]));
+                            md.push(rec[..20].try_into().unwrap());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(out)?;
+    sha.sort_unstable();
+    md.sort_unstable();
+    sect.sort_unstable();
+    std::fs::write(out.join("sha256.bin"), sha.concat())?;
+    std::fs::write(out.join("md5.bin"), md.concat())?;
+    std::fs::write(out.join("sect.bin"), sect.concat())?;
+    std::fs::write(out.join("names.txt"), names.join("\n"))?;
+    std::fs::write(out.join("fp.txt"), fp.into_iter().collect::<Vec<_>>().join("\n"))?;
+    Ok(sha.len() + md.len() + sect.len())
+}
+
+// --- signatures bundle ------------------------------------------------------------
+
+pub struct Sigs {
+    pub known: Known,
+    pub rules: Option<yara_x::Rules>,
+    pub deep: Option<yara_x::Rules>, // ClamAV body/logical rules: ~550 MB, loaded only for manual scans
+    pub clam: Option<Clam>,
+    pub ver: String, // cached engine hits are reused only while this matches
+}
+
+fn yara_scanner(rules: &yara_x::Rules) -> yara_x::Scanner<'_> {
+    let mut s = yara_x::Scanner::new(rules);
+    s.set_timeout(Duration::from_secs(10));
+    s
+}
+
+/// "YARA: <rule>" for YARA Forge rules, "ClamAV: <name>" for converted ClamAV signatures.
+fn shown_name(m: &yara_x::Rule) -> String {
+    match m.metadata().find(|(k, _)| *k == "clam") {
+        Some((_, yara_x::MetaValue::String(name))) => format!("ClamAV: {name}"),
+        _ => format!("YARA: {}", m.identifier()),
+    }
+}
+
+/// One YARA-X scanner per rule set (core, and ClamAV body rules during manual scans). One per thread.
+pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>);
+
+impl<'r> Scanners<'r> {
+    pub fn new(sigs: &'r Sigs) -> Self {
+        Scanners(sigs.rules.iter().chain(&sigs.deep).map(yara_scanner).collect())
+    }
+}
+
+fn yara_names(scanner: &mut Scanners, data: &[u8]) -> Vec<String> {
+    let mut out = vec![];
+    for s in &mut scanner.0 {
+        if let Ok(r) = s.scan(data) {  // timeout or error: not a detection
+            out.extend(r.matching_rules().map(|m| shown_name(&m)));
+        }
+    }
+    out
+}
+
+// --- PE traits ------------------------------------------------------------------
+
+/// (name, raw size, raw bytes, characteristics) of a Windows PE file's sections; empty for anything else.
+fn pe_sections(data: &[u8]) -> Vec<(String, u32, &[u8], u32)> {
+    let u16at = |o: usize| data.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32at = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if !data.starts_with(b"MZ") || data.len() < 0x40 {
+        return vec![];
+    }
+    let off = u32at(0x3C).unwrap() as usize;
+    if data.get(off..off + 4) != Some(b"PE\0\0") {
+        return vec![];
+    }
+    let (Some(count), Some(opt)) = (u16at(off + 6), u16at(off + 20)) else { return vec![] };
+    let table = off + 24 + opt;
+    let mut out = vec![];
+    for i in 0..count.min(96) {
+        let s = table + 40 * i;
+        if s + 40 > data.len() {
+            break;
+        }
+        let (size, ptr) = (u32at(s + 16).unwrap(), u32at(s + 20).unwrap() as usize);
+        let raw = data.get(ptr.min(data.len())..(ptr + size as usize).min(data.len())).unwrap_or(&[]);
+        let name = String::from_utf8_lossy(&data[s..s + 8]).trim_end_matches('\0').to_string();
+        out.push((name, size, raw, u32at(s + 36).unwrap()));
+    }
+    out
+}
+
+fn entropy(b: &[u8]) -> f64 {
+    let mut counts = [0usize; 256];
+    b.iter().for_each(|&x| counts[x as usize] += 1);
+    let n = b.len() as f64;
+    -counts.iter().filter(|&&c| c > 0).map(|&c| c as f64 / n * (c as f64 / n).log2()).sum::<f64>()
+}
+
+/// Static traits malware often has. Only reported for unsigned programs that came from the internet.
+fn pe_flags(sections: &[(String, u32, &[u8], u32)]) -> Vec<&'static str> {
+    let mut out = vec![];
+    let exec = |c: u32| c & 0x2000_0000 != 0;
+    if sections.iter().any(|s| ["UPX0", "UPX1", "UPX2", ".UPX"].contains(&s.0.to_uppercase().as_str())) {
+        out.push("Packed program (UPX)");
+    } else if sections.iter().any(|s| exec(s.3) && s.2.len() > 4096 && entropy(s.2) > 7.3) {
+        out.push("Packed or encrypted code");
+    }
+    if sections.iter().any(|s| exec(s.3) && s.3 & 0x8000_0000 != 0) {
+        out.push("Writable and executable code section");
+    }
+    out
+}
+
+/// Content checks that depend only on the bytes, so they can be cached: YARA, ClamAV PE-section hashes and
+/// static PE traits (stored with a "~" prefix; whether they matter depends on where the file came from).
+fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> Vec<String> {
+    let mut hits: Vec<String> = if wants_yara(ext, data) {
+        yara_names(scanner, data)
+    } else {
+        vec![]
+    };
+    let sections = pe_sections(data);
+    if let Some(clam) = &sigs.clam {
+        hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
+    }
+    hits.extend(pe_flags(&sections).into_iter().map(|f| format!("~{f}")));
+    hits
+}
+
+fn clam_kind(name: &str) -> &'static str {
+    if name.contains("PUA.") { "suspicious" } else { "threat" }
+}
+
+/// Hash list, ClamAV and YARA for one archive member held in memory.
+fn member_findings(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Scanners) -> Vec<Finding> {
+    if data.is_empty() {
+        return vec![]; // an empty file can't be malware; some lists carry the empty-file hash
+    }
+    let (sha256, md5) = (hex::encode(Sha256::digest(data)), hex::encode(Md5::digest(data)));
+    let mut found: Vec<Finding> = sigs.known.get(&sha256).map(|n| finding("threat", n, shown)).into_iter().collect();
+    if sigs.clam.as_ref().is_some_and(|c| c.trusted(&sha256, &md5)) {
+        return found;
+    }
+    let mut names: Vec<String> = sigs.clam.as_ref().map(|c| c.lookup(&sha256, &md5)).unwrap_or_default();
+    names.extend(engine_hits(data, ext, sigs, scanner).into_iter().filter(|h| !h.starts_with('~')));
+    for n in names {
+        let shown_name = if n.contains(": ") { n.clone() } else { format!("ClamAV: {n}") };
+        found.push(finding(clam_kind(&n), shown_name, shown));
+    }
+    found
+}
+
+/// Checks every member of a zip/jar/apk in memory (and zips inside it), and flags Office files with macros.
+/// Encrypted, huge or over-budget members are skipped.
+fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+    let mut found = vec![];
+    let Ok(mut z) = zip::ZipArchive::new(src) else { return found };
+    if OFFICE_X.contains(&ext) {
+        if z.file_names().flatten().any(|n| n.to_lowercase().ends_with("vbaproject.bin")) {
+            found.push(finding("suspicious", "Office file with macros", shown_base));
+        }
+        return found;
+    }
+    let mut budget = ARCHIVE_BUDGET;
+    for i in 0..z.len() {
+        let Ok(mut m) = z.by_index(i) else { continue }; // encrypted or unsupported method
+        if m.is_dir() || m.size() > MAX_BYTES || m.size() > budget {
+            continue;
+        }
+        let mut data = Vec::with_capacity(m.size() as usize);
+        let limit = m.size().min(budget);
+        if (&mut m).take(limit).read_to_end(&mut data).is_err() {
+            continue;
+        }
+        budget -= data.len() as u64;
+        let mname = m.name().map(|n| n.to_string()).unwrap_or_default();
+        let shown = format!("{shown_base} > {mname}");
+        let mext = ext_of(&mname);
+        found.extend(member_findings(&data, &mext, &shown, sigs, scanner));
+        if (ARCHIVE_EXT.contains(&mext.as_str()) || OFFICE_X.contains(&mext.as_str())) && depth + 1 < MAX_DEPTH {
+            found.extend(scan_zip(Cursor::new(data), &shown, &mext, sigs, scanner, depth + 1));
+        }
+    }
+    found
+}
+
+/// Windows' own bsdtar (System32): reads rar, 7z, iso, cab and tar.* and refuses ../ and absolute member paths.
+fn tar_exe() -> PathBuf {
+    PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\tar.exe")
+}
+
+/// Runs a command without a console window and kills it after `secs`. None on failure or timeout.
+fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    let mut child = cmd.creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || { let mut v = vec![]; out.read_to_end(&mut v).map(|_| v) });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().ok()?.ok()?;
+                return Some(std::process::Output { status, stdout, stderr: vec![] });
+            }
+            Ok(None) if start.elapsed().as_secs() < secs => std::thread::sleep(Duration::from_millis(30)),
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+/// rar/7z/iso/cab/tar: lists sizes first (zip-bomb guard), unpacks into a temp folder inside our data folder
+/// (full scans skip it), scans the members like normal files and deletes the folder.
+fn scan_packed(path: &Path, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+    let tar = tar_exe();
+    let Some(listing) = run(std::process::Command::new(&tar).arg("-tvf").arg(path), 60) else { return vec![] };
+    let text = String::from_utf8_lossy(&listing.stdout);
+    let sizes: Option<Vec<u64>> = text.lines().filter(|l| l.starts_with('-'))
+        .map(|l| l.split_whitespace().nth(4).and_then(|s| s.parse().ok())).collect();
+    let Some(sizes) = sizes else { return vec![] };
+    if !listing.status.success() || sizes.is_empty() || sizes.iter().sum::<u64>() > ARCHIVE_BUDGET {
+        return vec![];
+    }
+    let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = data_dir().join(format!("unpack-{}-{nanos}", std::process::id()));
+    let mut found = vec![];
+    if std::fs::create_dir_all(&tmp).is_ok() && run(std::process::Command::new(&tar).arg("-xf").arg(path).arg("-C").arg(&tmp), 120).is_some() {
+        for member in walkdir::WalkDir::new(&tmp).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+            let m = member.path();
+            let Ok((_, inner)) = check_file(m, sigs, scanner, None, false, &HashSet::new(), depth + 1) else { continue };
+            let rel = m.strip_prefix(&tmp).unwrap_or(m).to_string_lossy().replace('\\', "/");
+            let ms = m.to_string_lossy();
+            for f in inner {
+                let rest = f.path.strip_prefix(ms.as_ref()).unwrap_or("");
+                found.push(finding(f.kind, f.name, format!("{} > {rel}{rest}", path.display())));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    found
+}
+
+// --- one file ------------------------------------------------------------------------
+
+/// Cached per-file result: reused when size and mtime match (hits only while the signature version matches).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub size: u64,
+    pub mtime: u64,
+    pub sha256: String,
+    pub sha1: String,
+    pub md5: String,
+    pub ver: String,
+    pub hits: Vec<String>,
+}
+
+fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = ext_of(&name);
+    let mut out = vec![];
+    let parts: Vec<&str> = name.rsplitn(3, '.').collect(); // reversed: [last, middle, rest]
+    if name.contains('\u{202e}') {
+        out.push("Hidden extension (RLO trick)");
+    } else if parts.len() == 3 && DOC_EXT.contains(&format!(".{}", parts[1]).as_str()) && LAUNCH_EXT.contains(&format!(".{}", parts[0]).as_str()) {
+        out.push("Double extension");
+    }
+    if EXEC_EXT.contains(&ext.as_str()) && ![".dll", ".sys", ".lnk", ".jar"].contains(&ext.as_str()) {
+        let web = sys::from_internet(path);
+        if (web || (in_downloads && (ext == ".exe" || ext == ".msi"))) && !sys::is_signed(path) {
+            out.push(if web { "Unsigned program from the internet" } else { "Unsigned program in Downloads" });
+        }
+    }
+    out
+}
+
+/// Program Files and Windows: only installers with admin rights can write there.
+fn in_protected_dir(path: &str) -> bool {
+    let l = path.to_lowercase();
+    ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"].iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .any(|d| l.starts_with(&(d.to_lowercase() + "\\")))
+}
+
+/// Returns the cache entry and the findings for one file. Reads each file once.
+/// Files whose SHA-256 is on the ignore list never produce findings.
+pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Option<Entry>,
+                  in_downloads: bool, ignored: &HashSet<String>, depth: u32) -> io::Result<(Entry, Vec<Finding>)> {
+    let meta = std::fs::metadata(path)?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+    let shown = path.to_string_lossy().to_string();
+    let ext = ext_of(&shown);
+    let mut entry = match cached {
+        Some(c) if c.size == meta.len() && c.mtime == mtime => c,
+        _ => Entry { size: meta.len(), mtime, sha256: String::new(), sha1: String::new(), md5: String::new(), ver: String::new(), hits: vec![] },
+    };
+    if entry.sha256.is_empty() || entry.ver != sigs.ver {
+        let (mut a, mut b, mut c) = (Sha256::new(), Sha1::new(), Md5::new());
+        let mut f = File::open(path)?;
+        // mapped, not copied: pages stay in the OS file cache instead of 8 threads' private memory.
+        // Windows refuses to truncate a file while it is mapped, so the view can't vanish under us.
+        let map = if meta.len() > 0 && meta.len() <= MAX_BYTES { Some(unsafe { memmap2::Mmap::map(&f)? }) } else { None };
+        let data: &[u8] = map.as_deref().unwrap_or(&[]);
+        if meta.len() <= MAX_BYTES {
+            a.update(data);
+            b.update(data);
+            c.update(data);
+        } else {
+            // too big for the engines: hash only
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 { break }
+                a.update(&buf[..n]);
+                b.update(&buf[..n]);
+                c.update(&buf[..n]);
+            }
+        }
+        entry.sha256 = hex::encode(a.finalize());
+        entry.sha1 = hex::encode(b.finalize());
+        entry.md5 = hex::encode(c.finalize());
+        entry.hits = if data.is_empty() { vec![] } else { engine_hits(data, &ext, sigs, scanner) };
+        entry.ver = sigs.ver.clone();
+    }
+
+    if ignored.contains(&entry.sha256) || entry.size == 0 {
+        return Ok((entry, vec![]));
+    }
+    // The community hash list has a few false positives (unsigned open-source tools). A file in an admin-only
+    // folder that only this list flags is shown as suspicious; ClamAV/YARA hits still count as threats.
+    let list_kind = if depth == 0 && in_protected_dir(&shown) { "suspicious" } else { "threat" };
+    let mut found: Vec<Finding> = sigs.known.get(&entry.sha256).map(|n| finding(list_kind, n, &shown)).into_iter().collect();
+    let trusted = sigs.clam.as_ref().is_some_and(|c| c.trusted(&entry.sha256, &entry.md5));
+    if let (Some(clam), false) = (&sigs.clam, trusted) {
+        found.extend(clam.lookup(&entry.sha256, &entry.md5).into_iter().map(|n| finding(clam_kind(&n), format!("ClamAV: {n}"), &shown)));
+    }
+    for h in entry.hits.iter().filter(|h| !h.starts_with('~')) {
+        if !(trusted && h.starts_with("ClamAV")) {
+            found.push(finding(if h.starts_with("ClamAV: PUA.") { "suspicious" } else { "threat" }, h, &shown));
+        }
+    }
+    if depth == 0 {
+        let reasons = heuristics(path, in_downloads);
+        found.extend(reasons.iter().map(|r| finding("suspicious", *r, &shown)));
+        if reasons.iter().any(|r| r.starts_with("Unsigned program")) {
+            // PE traits only count for unsigned programs from the internet
+            found.extend(entry.hits.iter().filter_map(|h| h.strip_prefix('~')).map(|h| finding("suspicious", h, &shown)));
+        }
+    }
+    if depth < MAX_DEPTH {
+        if ARCHIVE_EXT.contains(&ext.as_str()) || OFFICE_X.contains(&ext.as_str()) {
+            if let Ok(f) = File::open(path) {
+                found.extend(scan_zip(io::BufReader::new(f), &shown, &ext, sigs, scanner, depth));
+            }
+        } else if PACKED_EXT.contains(&ext.as_str()) {
+            found.extend(scan_packed(path, sigs, scanner, depth));
+        }
+    }
+    Ok((entry, found))
+}
+
+// --- on-disk cache ----------------------------------------------------------------------
+
+const FILES: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("files");
+
+pub struct Cache(redb::Database);
+use redb::{ReadableDatabase, ReadableTable};
+
+impl Cache {
+    pub fn open(path: &Path) -> Option<Cache> {
+        let db = redb::Database::create(path).or_else(|_| {
+            let _ = std::fs::remove_file(path); // corrupt or from another version: start over, it's only a cache
+            redb::Database::create(path)
+        });
+        db.ok().map(Cache)
+    }
+
+    pub fn get(&self, path: &str) -> Option<Entry> {
+        let tx = self.0.begin_read().ok()?;
+        let table = tx.open_table(FILES).ok()?;
+        let value = table.get(path).ok()??;
+        serde_json::from_slice(value.value()).ok()
+    }
+
+    pub fn put(&self, batch: &[(String, Entry)]) {
+        let Ok(tx) = self.0.begin_write() else { return };
+        if let Ok(mut table) = tx.open_table(FILES) {
+            for (p, e) in batch {
+                let _ = table.insert(p.as_str(), serde_json::to_vec(e).unwrap_or_default().as_slice());
+            }
+        }
+        let _ = tx.commit();
+    }
+}
+
+// --- many files -------------------------------------------------------------------------
+
+pub fn skip_dirs() -> Vec<PathBuf> {
+    vec![data_dir()] // our own quarantine and unpack folders
+}
+
+/// Every file under `roots`, lazily. Symlinks and junctions are not followed.
+pub fn walk(roots: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> + Send {
+    let skip = skip_dirs();
+    roots.into_iter().flat_map(move |r| {
+        let skip = skip.clone();
+        walkdir::WalkDir::new(r).into_iter()
+            .filter_entry(move |e| !skip.iter().any(|s| e.path() == s))
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+    })
+}
+
+/// Checks `paths` on all cores and calls `on_find` for each finding and `on_file(path, sha1 for programs)`.
+/// Only a few hundred paths are in flight at once, whatever the number of files.
+pub fn scan(paths: impl Iterator<Item = PathBuf> + Send, sigs: &Sigs, cache: Option<&Cache>, ignored: &HashSet<String>,
+            stop: &AtomicBool, mut on_file: impl FnMut(&Path, Option<&str>), mut on_find: impl FnMut(Finding)) {
+    let downloads = dirs_home().join("Downloads").to_string_lossy().to_lowercase();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let (path_tx, path_rx) = crossbeam_channel::bounded::<PathBuf>(workers * 32);
+    let (res_tx, res_rx) = crossbeam_channel::bounded(workers * 32);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for p in paths {
+                if stop.load(Relaxed) || path_tx.send(p).is_err() {
+                    break;
+                }
+            }
+        });
+        for _ in 0..workers {
+            let (rx, tx, downloads) = (path_rx.clone(), res_tx.clone(), &downloads);
+            s.spawn(move || {
+                let mut scanner = Scanners::new(sigs);
+                for p in rx {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    let key = p.to_string_lossy().to_string();
+                    let cached = cache.and_then(|c| c.get(&key));
+                    let in_dl = key.to_lowercase().starts_with(downloads.as_str());
+                    if let Ok(r) = check_file(&p, sigs, &mut scanner, cached, in_dl, ignored, 0) {
+                        if tx.send((p, key, r)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop((path_rx, res_tx));
+        let mut batch = Vec::new();
+        for (p, key, (entry, found)) in res_rx {
+            if stop.load(Relaxed) {
+                continue; // drain so workers can finish
+            }
+            let program = EXEC_EXT.contains(&ext_of(&key).as_str());
+            on_file(&p, program.then_some(entry.sha1.as_str()));
+            found.into_iter().for_each(&mut on_find);
+            batch.push((key, entry));
+            if batch.len() >= 512 {
+                cache.inspect(|c| c.put(&batch));
+                batch.clear();
+            }
+        }
+        if let Some(c) = cache {
+            c.put(&batch);
+        }
+    });
+}
+
+pub fn dirs_home() -> PathBuf {
+    // SPINYKIT_HOME: UI tests point the watched folders at a temp dir (changing USERPROFILE breaks WebView2)
+    std::env::var_os("SPINYKIT_HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
+}
+
+/// YARA over the memory of running programs that are not signed: catches packed or fileless code that looks
+/// clean on disk. Signed programs and Windows' own (catalog-signed) folders are skipped: fewer false alarms.
+pub fn scan_memory(programs: &BTreeMap<PathBuf, Vec<u32>>, rules: &yara_x::Rules, stop: &AtomicBool) -> Vec<Finding> {
+    let root = |v: &str, d: &str| PathBuf::from(std::env::var(v).unwrap_or_else(|_| d.into()));
+    let system = [root("SystemRoot", r"C:\Windows"), root("ProgramFiles", r"C:\Program Files").join("WindowsApps")];
+    let system: Vec<String> = system.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    let targets: Vec<(&PathBuf, u32)> = programs.iter()
+        .filter(|(p, _)| { let l = p.to_string_lossy().to_lowercase(); !system.iter().any(|s| l.starts_with(s.as_str())) })
+        .filter(|(p, _)| !sys::is_signed(p))
+        .flat_map(|(p, pids)| pids.iter().map(move |&pid| (p, pid)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let mut scanner = yara_scanner(rules);
+                scanner.set_timeout(Duration::from_secs(5));
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(&(path, pid)) = targets.get(i) else { break };
+                    let (start, mut names) = (Instant::now(), HashSet::new());
+                    sys::read_memory(pid, 512 << 20, |region| {
+                        if let Ok(r) = scanner.scan(region) {
+                            names.extend(r.matching_rules().map(|m| shown_name(&m)));
+                        }
+                        !stop.load(Relaxed) && start.elapsed() < Duration::from_secs(15)
+                    });
+                    let mut f = found.lock().unwrap();
+                    f.extend(names.into_iter().map(|n| finding("threat", format!("Memory {n}"), path.to_string_lossy())));
+                }
+            });
+        }
+    });
+    found.into_inner().unwrap()
+}
+
+
+/// Autostart entries that run an unsigned program from a folder any program can write to (user profile,
+/// ProgramData, Temp): the classic way malware survives a reboot. Programs in Program Files need admin rights
+/// to place there and are left to the signature checks.
+pub fn autostart_findings(files: &[PathBuf], ignored: &HashSet<String>) -> Vec<Finding> {
+    let roots: Vec<String> = ["USERPROFILE", "ProgramData", "TEMP"].iter()
+        .filter_map(|v| std::env::var(v).ok()).map(|p| p.to_lowercase()).collect();
+    files.iter()
+        .filter(|f| { let l = f.to_string_lossy().to_lowercase(); roots.iter().any(|r| l.starts_with(r.as_str())) })
+        .filter(|f| EXEC_EXT.contains(&ext_of(&f.to_string_lossy()).as_str()) && !sys::is_signed(f))
+        .filter(|f| std::fs::read(f).is_ok_and(|d| !ignored.contains(&hex::encode(Sha256::digest(d)))))
+        .map(|f| finding("suspicious", "Unsigned program starts with Windows from a user folder", f.to_string_lossy()))
+        .collect()
+}

@@ -1,0 +1,274 @@
+//! Turns ClamAV body (.ndb) and logical (.ldb) signatures into YARA-X rules, so the same single YARA pass also
+//! runs ClamAV's content signatures. Only what maps exactly is converted; anything else (PCRE, byte compares,
+//! normalized HTML/text targets, section offsets, case-insensitive/wide hex) is skipped, never approximated.
+//! Each rule carries the ClamAV name in `meta: clam`, so findings show as "ClamAV: <name>".
+
+/// ClamAV hex body → YARA hex string body, or None if it uses something YARA hex can't express.
+pub fn hex_to_yara(sig: &str, min_bytes: usize) -> Option<String> {
+    let b = sig.as_bytes();
+    let (mut out, mut i, mut bytes) = (String::new(), 0, 0usize);
+    let push = |out: &mut String, s: &str| { out.push_str(s); out.push(' '); };
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_hexdigit() || c == '?' {
+            let n = *b.get(i + 1)? as char;
+            if !(n.is_ascii_hexdigit() || n == '?') {
+                return None;
+            }
+            push(&mut out, &format!("{c}{n}").to_uppercase());
+            bytes += 1;
+            i += 2;
+        } else if c == '*' {
+            push(&mut out, "[-]");
+            i += 1;
+        } else if c == '{' || c == '[' {
+            let close = if c == '{' { '}' } else { ']' };
+            let end = sig[i..].find(close)? + i;
+            let body = &sig[i + 1..end];
+            let jump = match body.split_once('-') {
+                None => format!("[{}]", body.parse::<u32>().ok()?),
+                Some(("", m)) => format!("[0-{}]", m.parse::<u32>().ok()?),
+                Some((n, "")) => format!("[{}-]", n.parse::<u32>().ok()?),
+                Some((n, m)) => {
+                    let (n, m) = (n.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+                    if n > m { return None }
+                    format!("[{n}-{m}]")
+                }
+            };
+            push(&mut out, &jump);
+            i = end + 1;
+        } else if c == '(' {
+            let end = sig[i..].find(')')? + i;
+            let alts: Option<Vec<String>> = sig[i + 1..end].split('|').map(|a| {
+                if a.is_empty() || a.len() % 2 != 0 { return None }
+                a.as_bytes().chunks(2).map(|p| {
+                    let p = std::str::from_utf8(p).ok()?;
+                    p.chars().all(|c| c.is_ascii_hexdigit() || c == '?').then(|| p.to_uppercase())
+                }).collect::<Option<Vec<_>>>().map(|v| v.join(" "))
+            }).collect();
+            push(&mut out, &format!("( {} )", alts?.join(" | ")));
+            bytes += 1;
+            i = end + 1;
+        } else {
+            return None; // !(..) negation, (B)/(L) anchors, anything unknown
+        }
+    }
+    // floating patterns need enough bytes to search fast and not match by chance; anchored ones may be short
+    (bytes >= min_bytes && !out.starts_with('[') && !out.trim_end().ends_with(']')).then(|| out.trim_end().to_string())
+}
+
+/// File-type check for a ClamAV target number, or None for targets we skip.
+fn target_cond(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "0" => "true",
+        "1" => "uint16(0) == 0x5A4D",
+        "2" => "uint32(0) == 0xE011CFD0",
+        "6" => "uint32(0) == 0x464C457F",
+        "9" => "(uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE or uint32(0) == 0xBEBAFECA)",
+        "10" => "uint32(0) == 0x46445025",
+        "11" => "(uint16(0) == 0x5746 or uint16(0) == 0x5743 or uint16(0) == 0x575A)",
+        "12" => "(uint32(0) == 0xBEBAFECA or uint16(0) == 0x4B50)",
+        "5" => "true",
+        _ => return None, // 3 HTML, 4 mail, 7 text: ClamAV matches those on normalized content
+    })
+}
+
+fn quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Offset prefix of a subsignature ("n:", "n,m:", "EP+n:", "EOF-n:") → YARA position test for `$s`.
+fn offset_cond(off: &str, s: &str) -> Option<String> {
+    if off == "*" { return Some(format!("${s}")) }
+    let (base, shift) = off.split_once(',').map_or((off, None), |(a, b)| (a, Some(b)));
+    let shift: u64 = match shift { Some(x) => x.parse().ok()?, None => 0 };
+    let at = if let Some(n) = base.strip_prefix("EOF-") {
+        format!("filesize - {}", n.parse::<u64>().ok()?)
+    } else if let Some(n) = base.strip_prefix("EP+") {
+        format!("pe.entry_point + {}", n.parse::<u64>().ok()?)
+    } else if let Some(n) = base.strip_prefix("EP-") {
+        format!("pe.entry_point - {}", n.parse::<u64>().ok()?)
+    } else {
+        base.parse::<u64>().ok()?.to_string()
+    };
+    Some(if shift == 0 { format!("${s} at {at}") } else { format!("${s} in ({at}..{at} + {shift})") })
+}
+
+/// One .ndb line → YARA rule text.
+pub fn ndb_rule(line: &str, id: usize) -> Option<String> {
+    let p: Vec<&str> = line.split(':').collect();
+    if p.len() < 4 { return None }
+    let (name, target, off, hex) = (p[0], p[1], p[2], p[3]);
+    let cond = target_cond(target)?;
+    let pos = offset_cond(off, "a")?;
+    let y = hex_to_yara(hex, if off == "*" { 4 } else { 2 })?;
+    Some(format!("rule clam_{id} {{ meta: clam = \"{}\" strings: $a = {{ {y} }} condition: {cond} and {pos} }}\n", quote(name)))
+}
+
+/// Logical expression ("(0&1)|2>3", "(0|1|2)>1,2") → YARA condition over $s0..$sN.
+fn expr(e: &str, n: usize) -> Option<String> {
+    struct P<'a> { s: &'a [u8], i: usize, n: usize }
+    impl P<'_> {
+        fn peek(&self) -> Option<u8> { self.s.get(self.i).copied() }
+        fn num(&mut self) -> Option<u64> {
+            let st = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) { self.i += 1 }
+            std::str::from_utf8(&self.s[st..self.i]).ok()?.parse().ok()
+        }
+        // an operand with its subsigs, then an optional =N / >N / <N [,M] count modifier
+        fn atom(&mut self) -> Option<String> {
+            let (text, subs): (String, Vec<usize>) = if self.peek() == Some(b'(') {
+                self.i += 1;
+                let start = self.i;
+                let inner = self.or()?;
+                if self.peek() != Some(b')') { return None }
+                let raw = std::str::from_utf8(&self.s[start..self.i]).ok()?.to_string();
+                self.i += 1;
+                let subs = raw.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+                (format!("({inner})"), subs)
+            } else {
+                let k = self.num()? as usize;
+                if k >= self.n { return None }
+                (format!("$s{k}"), vec![k])
+            };
+            let Some(op) = self.peek().filter(|c| b"=<>".contains(c)) else { return Some(text) };
+            self.i += 1;
+            let count = self.num()?;
+            let distinct = if self.peek() == Some(b',') { self.i += 1; Some(self.num()?) } else { None };
+            let sum = subs.iter().map(|k| format!("#s{k}")).collect::<Vec<_>>().join(" + ");
+            let op = match op { b'=' => "==", b'>' => ">", _ => "<" };
+            let mut c = format!("({sum}) {op} {count}");
+            if let Some(m) = distinct {
+                let list = subs.iter().map(|k| format!("$s{k}")).collect::<Vec<_>>().join(", ");
+                c = format!("({c} and {m} of ({list}))");
+            }
+            Some(c)
+        }
+        fn and(&mut self) -> Option<String> {
+            let mut out = self.atom()?;
+            while self.peek() == Some(b'&') { self.i += 1; out = format!("{out} and {}", self.atom()?) }
+            Some(out)
+        }
+        fn or(&mut self) -> Option<String> {
+            let mut out = self.and()?;
+            while self.peek() == Some(b'|') { self.i += 1; out = format!("{out} or {}", self.and()?) }
+            Some(out)
+        }
+    }
+    let mut p = P { s: e.as_bytes(), i: 0, n };
+    let out = p.or()?;
+    (p.i == e.len()).then_some(out)
+}
+
+/// One .ldb line → YARA rule text.
+pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
+    let p: Vec<&str> = line.split(';').collect();
+    if p.len() < 4 { return None }
+    let (name, tdb, logic, subs) = (p[0], p[1], p[2], &p[3..]);
+    let mut conds = vec![];
+    for kv in tdb.split(',') {
+        let (k, v) = kv.split_once(':')?;
+        match k {
+            "Engine" => {}
+            "Target" => conds.push(target_cond(v)?.to_string()),
+            "FileSize" => {
+                let (a, b) = v.split_once('-').unwrap_or((v, v));
+                conds.push(format!("filesize >= {} and filesize <= {}", a.parse::<u64>().ok()?, b.parse::<u64>().ok()?));
+            }
+            _ => return None, // Container, NumberOfSections, IconGroup...: needs ClamAV's context
+        }
+    }
+    let mut strings = String::new();
+    let mut positions = vec![];
+    for (k, sub) in subs.iter().enumerate() {
+        if sub.contains("::") || sub.contains('/') { return None } // modifiers (nocase/wide) or PCRE
+        let (off, hex) = match sub.rsplit_once(':') { Some((o, h)) => (o, h), None => ("*", *sub) };
+        let y = hex_to_yara(hex, if off == "*" { 4 } else { 2 })?;
+        strings.push_str(&format!("$s{k} = {{ {y} }} "));
+        let pos = offset_cond(off, &format!("s{k}"))?;
+        if pos != format!("$s{k}") { positions.push(pos) }
+    }
+    if subs.is_empty() { return None }
+    let mut logic = expr(logic, subs.len())?;
+    if !positions.is_empty() {
+        // anchored subsigs must match at their offset; ClamAV counts them only there
+        logic = format!("({logic}) and {}", positions.join(" and "));
+    }
+    conds.push(format!("({logic})"));
+    Some(format!("rule clam_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
+}
+
+/// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
+pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usize)> {
+    use std::io::{Read, Seek};
+    let (mut src, mut ok, mut total) = (String::from("import \"pe\"\n"), 0, 0);
+    for cvd in ["main.cvd", "daily.cvd"] {
+        let mut f = std::fs::File::open(cvd_dir.join(cvd))?;
+        f.seek(std::io::SeekFrom::Start(512))?;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let kind = entry.path()?.to_string_lossy().rsplit('.').next().unwrap_or("").to_string();
+            if kind != "ndb" && kind != "ldb" { continue }
+            let mut raw = vec![];
+            entry.read_to_end(&mut raw)?;
+            for line in String::from_utf8_lossy(&raw).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+                total += 1;
+                let rule = if kind == "ndb" { ndb_rule(line.trim(), total) } else { ldb_rule(line.trim(), total) };
+                if let Some(r) = rule {
+                    src.push_str(&r);
+                    ok += 1;
+                }
+            }
+        }
+    }
+    Ok((src, ok, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_syntax() {
+        assert_eq!(hex_to_yara("dead??beef", 4).unwrap(), "DE AD ?? BE EF");
+        assert_eq!(hex_to_yara("deadbe*ef00{4}aa{2-5}bb{-3}cc{6-}dd", 4).unwrap(), "DE AD BE [-] EF 00 [4] AA [2-5] BB [0-3] CC [6-] DD");
+        assert_eq!(hex_to_yara("de(aa|bb)adbeef", 4).unwrap(), "DE ( AA | BB ) AD BE EF");
+        assert_eq!(hex_to_yara("dea?ad?fbe", 4).unwrap(), "DE A? AD ?F BE");
+        assert!(hex_to_yara("de!(aa)adbeef", 4).is_none());
+        assert!(hex_to_yara("deadbeef", 4).is_some());
+        assert!(hex_to_yara("dead", 4).is_none()); // too short to search for anywhere
+        assert!(hex_to_yara("4d5a", 2).is_some()); // fine when anchored
+    }
+
+    #[test]
+    fn logic() {
+        assert_eq!(expr("0&1", 2).unwrap(), "$s0 and $s1");
+        assert_eq!(expr("(0|1)&2", 3).unwrap(), "($s0 or $s1) and $s2");
+        assert_eq!(expr("0>2", 1).unwrap(), "(#s0) > 2");
+        assert_eq!(expr("(0|1|2)>1,2", 3).unwrap(), "((#s0 + #s1 + #s2) > 1 and 2 of ($s0, $s1, $s2))");
+        assert!(expr("0&3", 2).is_none()); // unknown subsig
+    }
+
+    #[test]
+    fn converted_rules_compile_and_match() {
+        let src = [
+            "import \"pe\"",
+            &ndb_rule("Test.Ndb-1:0:*:5350494e595f4e4442", 1).unwrap(),
+            &ndb_rule("Test.Pe-1:1:*:5350494e595f5045", 2).unwrap(),
+            &ldb_rule("Test.Ldb-1;Engine:51-255,Target:0;(0&1);414243444546;0:4d5a", 3).unwrap(),
+            &ldb_rule("Test.Count-1;Engine:51-255,Target:0;0>1;58595a5758", 4).unwrap(),
+        ].join("\n");
+        let rules = yara_x::compile(src.as_str()).unwrap();
+        let mut s = yara_x::Scanner::new(&rules);
+        let names = |s: &mut yara_x::Scanner, d: &[u8]| -> Vec<String> {
+            s.scan(d).unwrap().matching_rules().map(|r| r.metadata().find(|(k, _)| *k == "clam").map(|(_, v)| format!("{v:?}")).unwrap()).collect()
+        };
+        assert_eq!(names(&mut s, b"xx SPINY_NDB xx").len(), 1);
+        assert!(names(&mut s, b"xx SPINY_PE xx").is_empty()); // not a PE
+        assert_eq!(names(&mut s, b"MZ SPINY_PE ABCDEF").len(), 2); // PE rule + ldb (MZ at 0 and ABCDEF)
+        assert!(names(&mut s, b"x MZ ABCDEF").is_empty()); // MZ not at offset 0
+        assert!(names(&mut s, b"XYZWX").is_empty());
+        assert_eq!(names(&mut s, b"XYZWX XYZWX").len(), 1);
+    }
+}

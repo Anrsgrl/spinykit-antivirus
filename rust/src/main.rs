@@ -1,0 +1,373 @@
+//! Spinykit Antivirus: the window (ui.html in the system WebView2) and the calls the page makes.
+//! The page talks to us exactly as it did to the Python version: `pywebview.api.fn(...)` returns a promise,
+//! and we push events with `ui.fn(...)`. A small shim below maps that onto wry's IPC.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod clamyara;
+mod engine;
+mod store;
+mod sys;
+mod update;
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::WindowBuilder;
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, http};
+
+use engine::{Cache, Sigs};
+use store::{data_dir, now, read_json, write_json};
+
+enum UserEvent {
+    Js(String),
+    Show, // bring the window forward (real-time finding)
+}
+
+const SHIM: &str = r#"
+window.__cb = {}; window.__n = 0;
+window.__reply = (id, v) => { const f = window.__cb[id]; delete window.__cb[id]; f && f(v); };
+window.pywebview = { api: new Proxy({}, { get: (_, fn) => (...args) => new Promise(res => {
+  const id = ++window.__n; window.__cb[id] = res;
+  window.ipc.postMessage(JSON.stringify({ id, fn, args }));
+}) }) };
+window.addEventListener('DOMContentLoaded', () => window.dispatchEvent(new Event('pywebviewready')));
+"#;
+
+fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+    Some(match path {
+        "/" | "/ui.html" => (include_bytes!("../../ui.html"), "text/html; charset=utf-8"),
+        "/assets/mark.svg" => (include_bytes!("../../assets/mark.svg"), "image/svg+xml"),
+        "/assets/mascot.svg" => (include_bytes!("../../assets/mascot.svg"), "image/svg+xml"),
+        "/assets/space-grotesk.woff2" => (include_bytes!("../../assets/space-grotesk.woff2"), "font/woff2"),
+        "/assets/figtree.woff2" => (include_bytes!("../../assets/figtree.woff2"), "font/woff2"),
+        "/assets/jetbrains-mono.woff2" => (include_bytes!("../../assets/jetbrains-mono.woff2"), "font/woff2"),
+        _ => return None,
+    })
+}
+
+fn quick_dirs() -> [PathBuf; 3] {
+    let home = engine::dirs_home();
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.clone());
+    [home.join("Downloads"), home.join("Desktop"), appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup")]
+}
+
+struct App {
+    sigs: Mutex<Option<Arc<Sigs>>>,
+    loaded: Condvar,
+    busy: Mutex<()>, // one scan or update at a time
+    stop: AtomicBool,
+    settings: Mutex<Value>,
+    proxy: Mutex<EventLoopProxy<UserEvent>>,
+}
+
+impl App {
+    fn sigs(&self) -> Arc<Sigs> {
+        let guard = self.loaded.wait_while(self.sigs.lock().unwrap(), |s| s.is_none()).unwrap();
+        guard.clone().unwrap()
+    }
+
+    fn send(&self, e: UserEvent) {
+        let _ = self.proxy.lock().unwrap().send_event(e);
+    }
+
+    fn js(&self, f: &str, args: &[Value]) {
+        let args: Vec<String> = args.iter().map(Value::to_string).collect();
+        self.send(UserEvent::Js(format!("ui.{f}({})", args.join(","))));
+    }
+
+    fn setting(&self, name: &str) -> bool {
+        self.settings.lock().unwrap()[name].as_bool().unwrap_or(false)
+    }
+
+    fn save(&self) {
+        let _ = write_json(&data_dir().join("settings.json"), &self.settings.lock().unwrap());
+    }
+
+    fn qdir() -> PathBuf {
+        data_dir().join("quarantine")
+    }
+
+    fn info(&self) -> Value {
+        let sigs = self.sigs();
+        let meta = read_json(&data_dir().join("version.json"));
+        let s = self.settings.lock().unwrap().clone();
+        let updated = meta["updated"].as_f64().unwrap_or(0.0);
+        json!({
+            "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
+            "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
+            "deep": if data_dir().join("clam.yrx").exists() { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
+            "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0,
+            "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "autostart": sys::get_autostart("Spinykit"),
+            "windows": true,
+            "due": s["daily"].as_bool().unwrap_or(false) && now() - s["last_quick"].as_f64().unwrap_or(0.0) > 86400.0,
+            "quarantined": store::list_quarantine(&Self::qdir()).len(),
+        })
+    }
+
+    /// Every call from the page lands here, on its own thread.
+    fn call(self: &Arc<Self>, f: &str, args: &[Value]) -> Value {
+        let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+        let result = |r: std::io::Result<Value>| r.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}));
+        match f {
+            "info" => self.info(),
+            "set_option" => {
+                let on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                match arg(0).as_str() {
+                    "autostart" => sys::set_autostart(on, "Spinykit"),
+                    n @ ("cloud" | "realtime" | "daily") => {
+                        self.settings.lock().unwrap()[n] = json!(on);
+                        self.save();
+                    }
+                    _ => {}
+                }
+                Value::Null
+            }
+            "update" => {
+                let app = self.clone();
+                std::thread::spawn(move || app.update());
+                Value::Null
+            }
+            "quarantine" => result(store::quarantine(&arg(0), &arg(1), &Self::qdir())
+                .map(|_| json!({"ok": true, "count": store::list_quarantine(&Self::qdir()).len()}))),
+            "ignore" => result(std::fs::read(arg(0).split(" > ").next().unwrap_or(""))
+                .and_then(|d| store::add_ignore(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(d)), &data_dir().join("ignore.json")))
+                .map(|_| json!({"ok": true}))),
+            "quarantine_list" => json!(store::list_quarantine(&Self::qdir())),
+            "restore" => result(store::restore(&arg(0), &Self::qdir(), &data_dir().join("ignore.json")).map(|p| json!({"ok": true, "path": p}))),
+            "forget" => {
+                store::forget(&arg(0), &Self::qdir());
+                json!({"ok": true})
+            }
+            "quick_scan" => self.start("quick".into()),
+            "full_scan" => self.start("full".into()),
+            "choose_and_scan" => match rfd::FileDialog::new().pick_folder() {
+                Some(dir) => self.start(dir.to_string_lossy().into()),
+                None => json!(false),
+            },
+            "stop" => {
+                self.stop.store(true, Relaxed);
+                Value::Null
+            }
+            _ => Value::Null,
+        }
+    }
+
+    fn update(&self) {
+        let _busy = self.busy.lock().unwrap();
+        self.sigs(); // wait for the first load
+        let error = update::update_signatures(&data_dir()).err();
+        if error.is_none() {
+            *self.sigs.lock().unwrap() = Some(Arc::new(update::load_sigs(&data_dir(), false)));
+        }
+        self.js("updated", &[self.info(), json!(error)]);
+    }
+
+    fn start(self: &Arc<Self>, what: String) -> Value {
+        self.stop.store(false, Relaxed);
+        let app = self.clone();
+        std::thread::spawn(move || app.run(&what));
+        json!(true)
+    }
+
+    fn run(&self, what: &str) {
+        self.sigs(); // wait for the first load
+        let _busy = self.busy.lock().unwrap();
+        // manual scans add ClamAV's body/logical rules; they are dropped again when the scan ends
+        let sigs = if data_dir().join("clam.yrx").exists() {
+            self.js("progress", &[json!(0), json!("Loading ClamAV body signatures…")]);
+            Arc::new(update::load_sigs(&data_dir(), true))
+        } else {
+            self.sigs()
+        };
+        let (mut n, mut last) = (0u64, Instant::now());
+        let mut programs: HashMap<String, String> = HashMap::new(); // sha1 -> path
+        let mut progs = Default::default();
+        let mut autostart = vec![];
+        let paths: Box<dyn Iterator<Item = PathBuf> + Send> = match what {
+            "quick" => {
+                self.js("progress", &[json!(0), json!("Listing running programs…")]);
+                progs = sys::running_programs();
+                autostart = sys::autostart_files();
+                // Kaspersky/Norton-style quick scan: memory, autostart, and where downloads and droppers land
+                let dirs: Vec<PathBuf> = quick_dirs().into_iter().chain([std::env::temp_dir()]).filter(|d| d.is_dir()).collect();
+                // a folder inside another listed folder is walked once, not twice
+                let dirs = dirs.iter().filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o))).cloned().collect();
+                let first: std::collections::BTreeSet<PathBuf> = progs.keys().cloned().chain(autostart.iter().cloned()).collect();
+                Box::new(first.into_iter().chain(engine::walk(dirs)))
+            }
+            "full" => {
+                self.js("progress", &[json!(0), json!("Listing every file on your disks…")]);
+                Box::new(engine::walk(sys::fixed_drives()))
+            }
+            dir if std::path::Path::new(dir).is_dir() => Box::new(engine::walk(vec![dir.into()])),
+            dir => return self.js("done", &[json!(0), json!(format!("Folder not found: {dir}"))]),
+        };
+        let cache = Cache::open(&data_dir().join("cache.redb"));
+        let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+        let mut flagged = HashSet::new();
+        engine::scan(paths, &sigs, cache.as_ref(), &ignored, &self.stop,
+            |p, sha1| {
+                n += 1;
+                if let Some(h) = sha1 {
+                    programs.insert(h.to_string(), p.to_string_lossy().into());
+                }
+                if last.elapsed() > Duration::from_millis(100) {
+                    last = Instant::now();
+                    self.js("progress", &[json!(n), json!(p.to_string_lossy())]);
+                }
+            },
+            |f| {
+                flagged.insert(f.path.clone());
+                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+            });
+        drop(cache);
+        for f in engine::autostart_findings(&autostart, &ignored) {
+            if !flagged.contains(&f.path) {
+                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+            }
+        }
+        if let (false, Some(rules), false) = (progs.is_empty(), &sigs.rules, self.stop.load(Relaxed)) {
+            self.js("progress", &[json!(n), json!("Scanning memory of unsigned running programs…")]);
+            for f in engine::scan_memory(&progs, rules, &self.stop) {
+                self.js("finding", &[json!(f.kind), json!(f.name), json!(f.path)]);
+            }
+        }
+        if self.setting("cloud") && !programs.is_empty() && !self.stop.load(Relaxed) {
+            self.js("progress", &[json!(n), json!(format!("Cloud check: {} program hashes", programs.len()))]);
+            match update::cloud_lookup(&programs.keys().cloned().collect::<Vec<_>>()) {
+                Ok(bad) => {
+                    for (sha1, source) in bad {
+                        if let Some(p) = programs.get(&sha1).filter(|p| !flagged.contains(*p)) {
+                            self.js("finding", &[json!("threat"), json!(format!("Cloud: flagged by {source}")), json!(p)]);
+                        }
+                    }
+                }
+                // offline: the local scan result still stands
+                Err(e) => self.js("finding", &[json!("info"), json!("Cloud check failed"), json!(e.to_string())]),
+            }
+        }
+        if what == "quick" && !self.stop.load(Relaxed) {
+            self.settings.lock().unwrap()["last_quick"] = json!(now());
+            self.save();
+        }
+        let stopped = self.stop.load(Relaxed).then_some("stopped");
+        self.js("done", &[json!(n), json!(stopped)]);
+    }
+
+    /// Real-time: polls Downloads, Desktop and Startup every 2 s and checks files once they stop changing.
+    fn watch(&self) {
+        let dirs = quick_dirs();
+        let startup = dirs[2].to_string_lossy().to_lowercase();
+        let downloads = dirs[0].to_string_lossy().to_lowercase();
+        let mut state = store::PollState::new();
+        store::poll(&dirs, &mut state, true); // files already there are the scans' job
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let ready = store::poll(&dirs, &mut state, false);
+            if !self.setting("realtime") || ready.is_empty() {
+                continue;
+            }
+            let sigs = self.sigs();
+            let mut scanner = engine::Scanners::new(&sigs);
+            let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+            for p in ready {
+                let lower = p.to_string_lossy().to_lowercase();
+                let Ok((entry, mut found)) = engine::check_file(&p, &sigs, &mut scanner, None, lower.starts_with(&downloads), &ignored, 0) else { continue };
+                if lower.starts_with(&startup) && found.is_empty() && !ignored.contains(&entry.sha256) {
+                    // classic persistence spot
+                    found.push(engine::Finding { kind: "suspicious", name: "New program set to run at startup".into(), path: p.to_string_lossy().into() });
+                }
+                if !found.is_empty() {
+                    let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
+                    self.js("realtime", &[json!(list)]);
+                    self.send(UserEvent::Show);
+                }
+            }
+        }
+    }
+}
+
+fn main() -> wry::Result<()> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let mut settings = json!({"cloud": false, "realtime": true, "daily": true, "last_quick": 0});
+    if let Value::Object(saved) = read_json(&data_dir().join("settings.json")) {
+        settings.as_object_mut().unwrap().extend(saved);
+    }
+    let app = Arc::new(App {
+        sigs: Mutex::new(None), loaded: Condvar::new(), busy: Mutex::new(()), stop: AtomicBool::new(false),
+        settings: Mutex::new(settings), proxy: Mutex::new(event_loop.create_proxy()),
+    });
+    let _ = std::fs::remove_file(data_dir().join("cache.json")); // old Python in-RAM cache
+    {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let sigs = update::load_sigs(&data_dir(), false); // window opens meanwhile
+            *app.sigs.lock().unwrap() = Some(Arc::new(sigs));
+            app.loaded.notify_all();
+            app.watch();
+        });
+    }
+
+    let window = WindowBuilder::new()
+        .with_title("Spinykit Antivirus")
+        .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 740.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(1000.0, 660.0))
+        .build(&event_loop)
+        .expect("window");
+    if std::env::args().any(|a| a == "--minimized") {
+        window.set_minimized(true); // started with Windows: stay out of the way
+    }
+
+    let mut context = WebContext::new(Some(data_dir().join("webview")));
+    let ipc_app = app.clone();
+    let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"); // wry's defaults
+    if let Ok(port) = std::env::var("SPINYKIT_DEVTOOLS_PORT") {
+        args += &format!(" --remote-debugging-port={port}"); // automated UI tests only; off unless set
+    }
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_additional_browser_args(args)
+        .with_background_color((12, 14, 17, 255))
+        .with_initialization_script(SHIM)
+        .with_custom_protocol("spiny".into(), |_, req: http::Request<Vec<u8>>| {
+            match asset(req.uri().path()) {
+                Some((body, mime)) => http::Response::builder().header("Content-Type", mime).body(Cow::Borrowed(body)),
+                None => http::Response::builder().status(404).body(Cow::Borrowed(&b""[..])),
+            }
+            .unwrap()
+        })
+        .with_ipc_handler(move |req: http::Request<String>| {
+            let Ok(msg) = serde_json::from_str::<Value>(req.body()) else { return };
+            let app = ipc_app.clone();
+            std::thread::spawn(move || {
+                let args = msg["args"].as_array().cloned().unwrap_or_default();
+                let reply = app.call(msg["fn"].as_str().unwrap_or(""), &args);
+                app.send(UserEvent::Js(format!("__reply({},{})", msg["id"], reply)));
+            });
+        })
+        .with_url("http://spiny.localhost/ui.html")
+        .build(&window)?;
+
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(UserEvent::Js(code)) => {
+                let _ = webview.evaluate_script(&code);
+            }
+            Event::UserEvent(UserEvent::Show) => {
+                window.set_minimized(false);
+                window.set_focus();
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+            _ => {}
+        }
+    });
+}

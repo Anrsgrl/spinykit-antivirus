@@ -1,0 +1,3 @@
+# Fallback list shipped with the app (EICAR test file only).
+# The real list is downloaded at first start into %LOCALAPPDATA%/Spinykit (see update_signatures in spinyscan.py).
+275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f EICAR-Test-File

@@ -1,0 +1,384 @@
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use md5::Md5;
+use sha2::{Digest, Sha256};
+
+use crate::engine::{self, Cache, Known, Sigs};
+use crate::{store, sys, update};
+
+const BAD: &[u8] = b"pretend this is malware";
+
+/// A temp folder deleted when the test ends, so test files never show up in the user's own scans of %TEMP%.
+struct Tmp(PathBuf);
+impl std::ops::Deref for Tmp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf { &self.0 }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn tmp() -> Tmp {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let d = std::env::temp_dir().join(format!("spiny-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    Tmp(d)
+}
+
+fn sigs(rules: Option<&str>) -> Sigs {
+    let mut known = Known::default();
+    known.insert(&hex::encode(Sha256::digest(BAD)), "Test-Bad");
+    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: None, clam: None, ver: "v1".into() }
+}
+
+/// (kind, name, path relative to `dir`) of every finding, sorted.
+fn run(dir: &Path, sigs: &Sigs, cache: Option<&Cache>, ignored: &HashSet<String>) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    let stop = AtomicBool::new(false);
+    engine::scan(engine::walk(vec![dir.into()]), sigs, cache, ignored, &stop, |_, _| {}, |f| {
+        let short = f.path.strip_prefix(&format!("{}\\", dir.display())).unwrap_or(&f.path).replace('\\', "/");
+        out.push((f.kind.to_string(), f.name, short));
+    });
+    out.sort();
+    out
+}
+
+fn t(kind: &str, name: &str, path: &str) -> (String, String, String) {
+    (kind.into(), name.into(), path.into())
+}
+
+fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in files {
+        z.start_file(*name, opts).unwrap();
+        z.write_all(data).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn hash_match_in_subfolder_only() {
+    let d = tmp();
+    std::fs::create_dir(d.join("sub")).unwrap();
+    std::fs::write(d.join("sub/bad.bin"), BAD).unwrap();
+    std::fs::write(d.join("ok.txt"), b"hello").unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("threat", "Test-Bad", "sub/bad.bin")]);
+}
+
+#[test]
+fn zip_member_and_nested_zip() {
+    let d = tmp();
+    std::fs::write(d.join("pack.zip"), zip_bytes(&[("inner/bad.bin", BAD), ("fine.txt", b"ok")])).unwrap();
+    let inner = zip_bytes(&[("bad.bin", BAD)]);
+    std::fs::write(d.join("outer.zip"), zip_bytes(&[("inner.zip", &inner)])).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("threat", "Test-Bad", "outer.zip > inner.zip > bad.bin"),
+        t("threat", "Test-Bad", "pack.zip > inner/bad.bin"),
+    ]);
+}
+
+#[test]
+fn office_macros() {
+    let d = tmp();
+    std::fs::write(d.join("report.docm"), zip_bytes(&[("word/vbaProject.bin", b"vba")])).unwrap();
+    std::fs::write(d.join("clean.docx"), zip_bytes(&[("word/document.xml", b"<w/>")])).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("suspicious", "Office file with macros", "report.docm")]);
+}
+
+#[test]
+fn yara_rule_and_prefilter() {
+    let d = tmp();
+    std::fs::write(d.join("x.ps1"), b"xx SPINY_MARKER xx").unwrap(); // script: YARA runs
+    std::fs::write(d.join("holiday.jpg"), b"xx SPINY_MARKER xx").unwrap(); // photo: skipped for speed
+    std::fs::write(d.join("renamed.jpg"), b"MZ SPINY_MARKER").unwrap(); // program disguised as photo
+    let s = sigs(Some(r#"rule Spiny_Test { strings: $a = "SPINY_MARKER" condition: $a }"#));
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [
+        t("threat", "YARA: Spiny_Test", "renamed.jpg"),
+        t("threat", "YARA: Spiny_Test", "x.ps1"),
+    ]);
+}
+
+#[test]
+fn double_extension() {
+    let d = tmp();
+    std::fs::write(d.join("invoice.pdf.exe"), b"MZ").unwrap();
+    std::fs::write(d.join("report.final.pdf"), b"%PDF").unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("suspicious", "Double extension", "invoice.pdf.exe")]);
+}
+
+#[test]
+fn cache_reused_for_unchanged_file() {
+    let d = tmp();
+    let f = d.join("bad.bin");
+    std::fs::write(&f, BAD).unwrap();
+    let cdir = tmp();
+    let cache = Cache::open(&cdir.join("cache.redb")).unwrap();
+    let s = sigs(None);
+    run(&d, &s, Some(&cache), &HashSet::new());
+    let key = f.to_string_lossy().to_string();
+    let mut e = cache.get(&key).unwrap();
+    e.sha256 = "0".repeat(64); // tamper the cached hash: an unchanged file must not be re-hashed
+    cache.put(&[(key, e)]);
+    assert_eq!(run(&d, &s, Some(&cache), &HashSet::new()), []);
+}
+
+#[test]
+fn ignored_hash_is_silent() {
+    let d = tmp();
+    std::fs::write(d.join("bad.bin"), BAD).unwrap();
+    let ignored = HashSet::from([hex::encode(Sha256::digest(BAD))]);
+    assert_eq!(run(&d, &sigs(None), None, &ignored), []);
+}
+
+#[test]
+fn stop_scans_nothing() {
+    let d = tmp();
+    std::fs::write(d.join("bad.bin"), BAD).unwrap();
+    let (stop, mut n, mut f) = (AtomicBool::new(true), 0, 0);
+    engine::scan(engine::walk(vec![d.to_path_buf()]), &sigs(None), None, &HashSet::new(), &stop, |_, _| n += 1, |_| f += 1);
+    assert_eq!((n, f), (0, 0));
+}
+
+#[test]
+fn quarantine_restore_forget() {
+    let (d, q) = (tmp(), tmp());
+    let f = d.join("bad.bin");
+    std::fs::write(&f, BAD).unwrap();
+    let qid = store::quarantine(&f.to_string_lossy(), "Test-Bad", &q).unwrap();
+    assert!(!f.exists());
+    assert_ne!(std::fs::read(q.join(format!("{qid}.bin"))).unwrap(), BAD); // stored scrambled
+    assert_eq!(store::list_quarantine(&q)[0]["reason"], "Test-Bad");
+    let ignore = q.join("ignore.json");
+    store::restore(&qid, &q, &ignore).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), BAD);
+    assert!(store::load_ignore(&ignore).contains(&hex::encode(Sha256::digest(BAD))));
+    assert!(store::list_quarantine(&q).is_empty());
+
+    // a finding inside an archive moves the whole archive
+    std::fs::write(d.join("a.zip"), b"zip").unwrap();
+    let qid = store::quarantine(&format!("{} > x.exe", d.join("a.zip").display()), "r", &q).unwrap();
+    assert!(!d.join("a.zip").exists());
+    store::forget(&qid, &q);
+    assert!(store::list_quarantine(&q).is_empty());
+}
+
+#[test]
+fn poll_waits_until_stable_and_sees_subfolders() {
+    let d = tmp();
+    std::fs::create_dir_all(d.join("a/b")).unwrap();
+    std::fs::write(d.join("old.exe"), b"MZ").unwrap();
+    let mut state = store::PollState::new();
+    let dirs = [d.clone()];
+    assert!(store::poll(&dirs, &mut state, true).is_empty());
+    let f = d.join("a/b/new.exe");
+    std::fs::write(&f, b"MZ").unwrap();
+    assert!(store::poll(&dirs, &mut state, false).is_empty()); // first sighting: maybe still downloading
+    assert_eq!(store::poll(&dirs, &mut state, false), [f]);
+    assert!(store::poll(&dirs, &mut state, false).is_empty()); // handed out once
+}
+
+#[test]
+fn seven_zip_and_tar_gz_via_bsdtar() {
+    let d = tmp();
+    let src = tmp();
+    std::fs::create_dir(src.join("deep")).unwrap();
+    std::fs::write(src.join("deep/bad.bin"), BAD).unwrap();
+    let tar = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\tar.exe");
+    for (fmt, name) in [("--format=7zip", "pack.7z"), ("-z", "pack.tar.gz")] {
+        let ok = std::process::Command::new(&tar).args(["-c", fmt, "-f"]).arg(d.join(name)).arg("-C").arg(&*src).arg("deep").status().unwrap();
+        assert!(ok.success());
+    }
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("threat", "Test-Bad", "pack.7z > deep/bad.bin"),
+        t("threat", "Test-Bad", "pack.tar.gz > deep/bad.bin"),
+    ]);
+}
+
+#[test]
+fn clam_index_from_cvd() {
+    let d = tmp();
+    let (good, sect) = (b"clam test sample".as_slice(), b"section bytes".as_slice());
+    let md5 = hex::encode(Md5::digest(BAD));
+    let sha = hex::encode(Sha256::digest(good));
+    let files = [
+        ("main.hdb", format!("{md5}:{}:Clam.Test-Md5\n", BAD.len())),
+        ("main.hsb", format!("{sha}:{}:Clam.Test-Sha\n", good.len())),
+        ("main.mdb", format!("{}:{}:Clam.Test-Sect\n", sect.len(), hex::encode(Md5::digest(sect)))),
+        ("main.fp", format!("{sha}:{}:fp\n", good.len())),
+    ];
+    let cvd = d.join("clamav");
+    std::fs::create_dir(&cvd).unwrap();
+    for name in ["main.cvd", "daily.cvd"] {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut tb = tar::Builder::new(&mut gz);
+            for (n, text) in files.iter().filter(|_| name == "main.cvd") {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(text.len() as u64);
+                h.set_cksum();
+                tb.append_data(&mut h, n, text.as_bytes()).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let mut raw = format!("ClamAV-VDB:x:{}:", if name == "main.cvd" { 62 } else { 27000 }).into_bytes();
+        raw.resize(512, b' ');
+        raw.extend(gz.finish().unwrap());
+        std::fs::write(cvd.join(name), raw).unwrap();
+    }
+    let (folder, version, count) = update::update_clam(&d).unwrap();
+    assert_eq!((folder.as_str(), version.as_str(), count), ("clam-62-27000", "62-27000", 3));
+    let clam = engine::Clam::open(&d.join(&folder)).unwrap();
+    assert_eq!(clam.len(), 3);
+    let mut s = sigs(None);
+    s.known = Known::default();
+    s.clam = Some(clam);
+    let files = tmp();
+    std::fs::write(files.join("x.bin"), BAD).unwrap();
+    std::fs::write(files.join("trusted.bin"), good).unwrap(); // on the FP list: silent
+    // a PE whose single section matches the .mdb entry
+    let mut pe = vec![0u8; 0x200];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3C] = 0x40;
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe[0x46] = 1; // one section
+    let sec = 0x40 + 24; // optional header size 0
+    pe[sec..sec + 5].copy_from_slice(b".text");
+    pe[sec + 16..sec + 20].copy_from_slice(&(sect.len() as u32).to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&0x100u32.to_le_bytes());
+    pe[0x100..0x100 + sect.len()].copy_from_slice(sect);
+    std::fs::write(files.join("prog.dat"), pe).unwrap();
+    assert_eq!(run(&files, &s, None, &HashSet::new()), [
+        t("threat", "ClamAV: Clam.Test-Md5", "x.bin"),
+        t("threat", "ClamAV: Clam.Test-Sect", "prog.dat"),
+    ]);
+}
+
+#[test]
+fn bad_rules_are_skipped_not_fatal() {
+    let src = "import \"pe\"\nrule Good { strings: $a = \"x\" condition: $a }\nrule Broken { condition: nope( }\nrule Good2 { condition: pe.number_of_sections > 0 }\n";
+    let (rules, skipped) = update::compile_rules(src);
+    assert_eq!((rules.iter().len(), skipped), (2, 1));
+}
+
+#[test]
+fn shipped_list_has_eicar() {
+    let k = Known::parse(include_str!("../../hashes.txt"));
+    assert!(k.get(update::EICAR).is_some());
+}
+
+#[test]
+fn running_programs_include_this_test() {
+    let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let progs: BTreeMap<PathBuf, Vec<u32>> = sys::running_programs().into_iter().map(|(p, v)| (p.canonicalize().unwrap_or(p), v)).collect();
+    assert!(progs[&me].contains(&std::process::id()));
+}
+
+#[test]
+fn mark_of_the_web_and_signature() {
+    let d = tmp();
+    let f = d.join("tool.exe");
+    std::fs::write(&f, b"MZ unsigned").unwrap();
+    assert!(!sys::from_internet(&f));
+    std::fs::write(format!("{}:Zone.Identifier", f.display()), "[ZoneTransfer]\nZoneId=3\n").unwrap();
+    assert!(sys::from_internet(&f));
+    assert!(!sys::is_signed(&f));
+    let s = sigs(None);
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [t("suspicious", "Unsigned program from the internet", "tool.exe")]);
+    let explorer = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("explorer.exe");
+    let curl = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\curl.exe");
+    assert!(sys::is_signed(&explorer) || sys::is_signed(&curl));
+}
+
+#[test]
+fn memory_scan_finds_marker_in_running_process() {
+    // the marker is assembled at runtime, so it exists in the child's memory but not on its command line
+    let mut child = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "$x = 'SPINY' + '_MEM_' + ('MARKER' * 2); Start-Sleep 30"])
+        .spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let rules = yara_x::compile(r#"rule Mem_Test { strings: $a = "SPINY_MEM_MARKERMARKER" wide ascii condition: $a }"#).unwrap();
+    let progs = BTreeMap::from([(PathBuf::from("C:/fake/unsigned.exe"), vec![child.id()])]);
+    let hits = engine::scan_memory(&progs, &rules, &AtomicBool::new(false));
+    let _ = child.kill();
+    assert_eq!(hits.iter().map(|f| (f.kind, f.name.as_str())).collect::<Vec<_>>(), [("threat", "Memory YARA: Mem_Test")]);
+}
+
+#[test]
+fn autostart_roundtrip() {
+    sys::set_autostart(true, "SpinykitTest");
+    let on = sys::get_autostart("SpinykitTest");
+    sys::set_autostart(false, "SpinykitTest");
+    assert!(on);
+    assert!(!sys::get_autostart("SpinykitTest"));
+}
+
+/// Real download + full signature load + a scan of Program Files, printing time and peak RAM.
+/// Run by hand: cargo test --release real_signatures -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_signatures_and_ram() {
+    let dir = store::data_dir();
+    let t0 = std::time::Instant::now();
+    let meta = if std::env::var("SPINY_NO_UPDATE").is_ok() { serde_json::Value::Null } else { update::update_signatures(&dir).unwrap() };
+    println!("update {:?}: {meta}", t0.elapsed());
+    let t0 = std::time::Instant::now();
+    let s = update::load_sigs(&dir, std::env::var("SPINY_LIGHT").is_err());
+    println!("load {:?}: hashes={} rules={}+{} clam={} ver={} | ram {} MB", t0.elapsed(), s.known.len(),
+             s.rules.as_ref().map_or(0, |r| r.iter().len()), s.deep.as_ref().map_or(0, |r| r.iter().len()), s.clam.as_ref().map_or(0, |c| c.len()), s.ver, ram_mb());
+    let target = std::env::var("SPINY_SCAN").unwrap_or_else(|_| r"C:\Program Files".into());
+    let cache_dir = tmp();
+    let cache = Cache::open(&cache_dir.join("c.redb")).unwrap();
+    let (stop, mut n, mut peak, mut found) = (AtomicBool::new(false), 0u64, 0u64, 0);
+    let t0 = std::time::Instant::now();
+    engine::scan(engine::walk(vec![target.into()]), &s, Some(&cache), &HashSet::new(), &stop,
+        |_, _| { n += 1; if n % 1000 == 0 { peak = peak.max(ram_mb()); } }, |f| { found += 1; println!("  {} {} {}", f.kind, f.name, f.path); });
+    println!("scan {n} files in {:?}, findings={found}, peak ram {peak} MB, end {} MB", t0.elapsed(), ram_mb());
+}
+
+fn ram_mb() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Pmc { cb: u32, faults: u32, peak_ws: usize, ws: usize, a: usize, b: usize, c: usize, d: usize, pagefile: usize, peak_pagefile: usize }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(p: *mut std::ffi::c_void, m: *mut Pmc, cb: u32) -> i32;
+    }
+    let mut m = Pmc { cb: size_of::<Pmc>() as u32, ..Default::default() };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
+    (m.pagefile >> 20) as u64 // private bytes
+}
+
+#[test]
+fn autostart_command_lines() {
+    let d = tmp();
+    let (a, b) = (d.join("my app.exe"), d.join("evil.dll"));
+    std::fs::write(&a, b"MZ").unwrap();
+    std::fs::write(&b, b"MZ").unwrap();
+    assert_eq!(sys::files_in_command(&format!("\"{}\" --minimized", a.display())), [a.clone()]);
+    assert_eq!(sys::files_in_command(&format!("{} --x", a.display())), [a.clone()]); // unquoted, with a space
+    assert_eq!(sys::files_in_command(&format!("rundll32.exe {},Start", b.display())), [b.clone()]);
+    let _ = sys::autostart_files(); // reads the real Run keys without failing
+    // unsigned program in a user-writable folder → suspicious, unless ignored
+    let user = PathBuf::from(std::env::var("TEMP").unwrap()).join(format!("spiny-auto-{}.exe", std::process::id()));
+    std::fs::write(&user, b"MZ unsigned").unwrap();
+    assert_eq!(engine::autostart_findings(&[user.clone()], &HashSet::new()).len(), 1);
+    let ignored = HashSet::from([hex::encode(Sha256::digest(b"MZ unsigned"))]);
+    assert!(engine::autostart_findings(&[user.clone()], &ignored).is_empty());
+    std::fs::remove_file(user).unwrap();
+}
+
+#[test]
+fn rules_roundtrip_in_same_process() {
+    let (a, _) = update::compile_rules("rule A { strings: $a = \"aaaa\" condition: $a }");
+    let (b, _) = update::compile_rules("rule B { strings: $a = \"bbbb\" condition: $a }");
+    let (sa, sb) = (a.serialize().unwrap(), b.serialize().unwrap());
+    let ra = yara_x::Rules::deserialize(&sa);
+    let rb = yara_x::Rules::deserialize(&sb);
+    assert!(ra.is_ok(), "{:?}", ra.err());
+    assert!(rb.is_ok(), "{:?}", rb.err());
+}

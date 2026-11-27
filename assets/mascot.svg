@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 400" role="img" aria-label="Puff, the Spinykit pufferfish">
+  <ellipse cx="214" cy="366" rx="120" ry="12" fill="#000" opacity=".18"/>
+  <g transform="translate(30 6) scale(1.42)"><defs>
+    <radialGradient id="mb" cx=".38" cy=".3" r=".85"><stop offset="0" stop-color="#F8D9A4"/><stop offset=".55" stop-color="#E8B268"/><stop offset="1" stop-color="#C98840"/></radialGradient>
+    <linearGradient id="ms" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#D9A055"/><stop offset="1" stop-color="#B5763A"/></linearGradient>
+    <clipPath id="mc"><circle cx="128" cy="134" r="76"/></clipPath>
+  </defs>
+  <path d="M60 134 C34 98 14 100 16 118 C22 128 22 140 16 150 C14 168 34 170 60 134Z" fill="url(#ms)"/>
+  <path d="M192.9 107.8 Q205.3 96.3 215.4 87.5 Q202.5 91 186 94.9ZM181.9 89.3 Q190.2 74.6 197.1 63.1 Q185.9 70.4 171.4 79.1ZM165.7 75 Q169.2 58.5 172.3 45.5 Q163.8 55.8 152.6 68.5ZM146 66.4 Q144.3 49.6 143.3 36.2 Q138.3 48.6 131.5 64.1ZM124.6 64.1 Q117.8 48.6 112.9 36.2 Q111.9 49.5 110.1 66.3ZM103.5 68.4 Q92.3 55.7 83.8 45.4 Q87 58.4 90.4 75ZM84.7 79 Q70.2 70.3 59 63 Q65.9 74.5 74.2 89.2ZM70 94.8 Q53.6 90.9 40.7 87.4 Q50.8 96.2 63.1 107.7ZM63.1 160.2 Q50.7 171.7 40.6 180.5 Q53.5 177 70 173.1ZM74.1 178.7 Q65.8 193.4 58.9 204.9 Q70.1 197.6 84.6 188.9ZM90.3 193 Q86.8 209.5 83.7 222.5 Q92.2 212.2 103.4 199.5ZM110 201.6 Q111.7 218.4 112.7 231.8 Q117.7 219.4 124.5 203.9ZM131.4 203.9 Q138.2 219.4 143.1 231.8 Q144.1 218.5 145.9 201.7ZM152.5 199.6 Q163.7 212.3 172.2 222.6 Q169 209.6 165.6 193ZM171.3 189 Q185.8 197.7 197 205 Q190.1 193.5 181.8 178.8ZM186 173.2 Q202.4 177.1 215.3 180.6 Q205.2 171.8 192.9 160.3Z" fill="url(#ms)" stroke="url(#ms)" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="128" cy="134" r="76" fill="url(#mb)"/>
+  <ellipse cx="132" cy="186" rx="72" ry="44" fill="#FBEBD0" clip-path="url(#mc)"/>
+  <ellipse cx="102" cy="94" rx="24" ry="12" fill="#fff" opacity=".28" transform="rotate(-28 102 94)"/>
+  <path d="M112 146 C94 150 90 172 104 178 C116 172 122 160 112 146Z" fill="#C98840" opacity=".85"/>
+  <circle cx="156" cy="112" r="22" fill="#fff"/>
+  <circle cx="162" cy="114" r="12.5" fill="#1E1A17"/>
+  <circle cx="167" cy="108" r="4.5" fill="#fff"/>
+  <ellipse cx="178" cy="148" rx="10" ry="6" fill="#F2A38C" opacity=".55"/>
+  <ellipse cx="203" cy="140" rx="8" ry="9.5" fill="#E58E78"/>
+  <ellipse cx="205" cy="140" rx="3.5" ry="5" fill="#8A3E2E"/></g>
+  <g fill="none" stroke="#8CCAAE" stroke-width="3" opacity=".8"><circle cx="346" cy="184" r="10"/><circle cx="368" cy="152" r="7"/><circle cx="382" cy="126" r="4.5"/></g>
+  <g transform="rotate(12 76 86)">
+    <path d="M62 82 V70 Q62 54 76 54 Q90 54 90 70 V82" fill="none" stroke="#8CCAAE" stroke-width="5" stroke-linecap="round"/>
+    <rect x="52" y="80" width="48" height="38" rx="9" fill="#8CCAAE"/>
+    <circle cx="76" cy="96" r="5" fill="#13171B"/><path d="M76 98 V106" stroke="#13171B" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <path d="M396 236 l4 9 9 4 -9 4 -4 9 -4 -9 -9 -4 9 -4z" fill="#E8B268"/>
+</svg>

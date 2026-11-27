@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spinykit Antivirus</title>
+<style>
+  /* Same tokens, fonts and motion as spinykit.com (packages/theme/theme.css + globals.css). Fonts are bundled: the app works offline. */
+  @font-face { font-family: "Space Grotesk"; font-weight: 300 700; src: url(assets/space-grotesk.woff2) format("woff2"); }
+  @font-face { font-family: "Figtree"; font-weight: 300 900; src: url(assets/figtree.woff2) format("woff2"); }
+  @font-face { font-family: "JetBrains Mono"; font-weight: 100 800; src: url(assets/jetbrains-mono.woff2) format("woff2"); }
+  :root {
+    color-scheme: dark;
+    --background: #0c0e11; --foreground: #e9ece8; --card: #13171b; --muted: #1b2026; --muted-fg: #8d978f;
+    --primary: #e8b268; --primary-fg: #1a1206; --accent: #2a2114; --border: #252b31; --mint: #8ccaae; --red: #e07f74;
+    --state: var(--primary);
+    --spring: cubic-bezier(.2, .9, .3, 1.3);
+    --display: "Space Grotesk", "Segoe UI", sans-serif; --body: "Figtree", "Segoe UI", sans-serif; --mono: "JetBrains Mono", Consolas, monospace;
+  }
+  body.clean { --state: var(--mint); }
+  body.threat { --state: var(--red); }
+  body.warn { --state: var(--primary); }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--background); color: var(--foreground); font: 15px/1.55 var(--body);
+    overflow: hidden; user-select: none; display: flex; flex-direction: column;
+    /* faint grid, like a radar/terminal screen */
+    background-image: linear-gradient(to right, rgb(255 255 255 / .035) 1px, transparent 1px), linear-gradient(to bottom, rgb(255 255 255 / .035) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+  button { font: inherit; border: 0; cursor: pointer; color: inherit; background: none; }
+
+  /* floating header, as on the site */
+  header { padding: 12px 16px 0; }
+  .bar {
+    display: flex; align-items: center; gap: 20px; height: 60px; padding: 0 10px 0 18px; border-radius: 16px;
+    border: 1px solid var(--border); background: rgb(19 23 27 / .8); backdrop-filter: blur(12px);
+    box-shadow: 0 8px 30px rgb(0 0 0 / .35);
+  }
+  .logo { display: flex; align-items: center; gap: 8px; font: 700 22px var(--display); letter-spacing: -.02em; }
+  .logo img { width: 36px; height: 36px; }
+  .logo span { color: var(--primary); }
+  nav { display: flex; gap: 2px; font-size: 13.5px; font-weight: 500; }
+  nav a {
+    display: flex; align-items: center; gap: 6px; padding: 8px 11px; border-radius: 9px; color: var(--muted-fg); cursor: pointer;
+    transition: background .25s, color .25s;
+  }
+  nav a:hover { background: var(--muted); color: var(--foreground); }
+  nav a.on { background: var(--accent); color: var(--primary); }
+  nav a.soon { cursor: default; }
+  nav small { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--muted-fg); }
+  nav a.busy small { animation: breathe 1s ease-in-out infinite; }
+  .local { margin-left: auto; display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--muted-fg); padding-right: 10px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 6px var(--mint); animation: breathe 2.4s ease-in-out infinite; }
+  .local.off .dot { background: var(--muted-fg); box-shadow: none; animation: none; }
+  @keyframes breathe { 50% { opacity: .45; } }
+
+  /* views */
+  .view { flex: 1; min-height: 0; transition: opacity .3s, transform .45s var(--spring); }
+  .view.hidden { display: none !important; }  /* beats the #id display rules below */
+  .view.enter { opacity: 0; transform: translateY(10px); }
+
+  /* hero */
+  #scanView { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px; align-items: center; padding: 14px 48px 22px; }
+  .eyebrow { font: 12px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--state); transition: color .6s; }
+  h1 { font: 700 42px/1.08 var(--display); letter-spacing: -.03em; margin-top: 10px; }
+  h1 em { font-style: normal; color: var(--state); transition: color .6s; }
+  .sub { color: var(--muted-fg); font-size: 15.5px; max-width: 480px; margin-top: 12px; }
+  .swap { transition: opacity .25s, transform .35s var(--spring); }
+  .swap.out { opacity: 0; transform: translateY(6px); }
+
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+  .btn { height: 44px; padding: 0 14px; border-radius: 12px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 8px; transition: transform .35s var(--spring), box-shadow .3s, background .25s, border-color .25s, opacity .25s; }
+  .btn:hover:not(:disabled) { transform: translateY(-2px); }
+  .btn:active:not(:disabled) { transform: translateY(0) scale(.98); transition-duration: .1s; }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .primary { background: var(--primary); color: var(--primary-fg); box-shadow: 0 10px 28px -12px rgb(232 178 104 / .7); }
+  .primary:hover:not(:disabled) { box-shadow: 0 16px 34px -12px rgb(232 178 104 / .8); }
+  .ghost { background: var(--card); color: var(--foreground); border: 1px solid var(--border); }
+  .ghost:hover:not(:disabled) { border-color: rgb(232 178 104 / .4); }
+  .danger { background: var(--red); color: #1d0b09; box-shadow: 0 10px 28px -12px rgb(224 127 116 / .7); }
+  .btn svg { width: 17px; height: 17px; }
+  #qall { display: none; }
+  body.threat:not(.scanning) #qall { display: inline-flex; animation: pop .45s var(--spring); }
+  @keyframes pop { from { opacity: 0; transform: scale(.9); } }
+
+  /* toggles */
+  .toggles { display: flex; flex-wrap: wrap; gap: 10px 20px; margin-top: 18px; }
+  .toggle { display: flex; align-items: center; gap: 9px; cursor: pointer; font-weight: 600; font-size: 13.5px; }
+  .toggle input { display: none; }
+  .switch { width: 34px; height: 20px; border-radius: 99px; background: var(--muted); border: 1px solid var(--border); position: relative; transition: background .3s, border-color .3s; flex: none; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted-fg); transition: transform .35s var(--spring), background .3s; }
+  .toggle input:checked + .switch { background: var(--accent); border-color: rgb(232 178 104 / .5); }
+  .toggle input:checked + .switch::after { transform: translateX(14px); background: var(--primary); }
+  .hint { font-size: 12px; color: var(--muted-fg); margin-top: 6px; }
+
+  .progress { margin-top: 14px; height: 0; opacity: 0; overflow: hidden; transition: height .4s var(--spring), opacity .3s; }
+  body.scanning .progress { height: 36px; opacity: 1; }
+  .prow { display: flex; align-items: center; gap: 12px; }
+  .track { flex: 1; height: 4px; border-radius: 99px; background: var(--muted); overflow: hidden; }
+  .track i { display: block; width: 30%; height: 100%; border-radius: 99px; background: linear-gradient(90deg, transparent, var(--primary), transparent); animation: slide 1.4s cubic-bezier(.45, 0, .55, 1) infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  .stop { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-fg); padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); transition: color .2s, border-color .2s; }
+  .stop:hover { color: var(--red); border-color: rgb(224 127 116 / .5); }
+  .now { font: 11.5px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 6px; }
+
+  /* stat cards: same as the site's tool cards (lift + soft colored border on hover) */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 22px; }
+  .stat {
+    padding: 12px 15px 11px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
+    transition: transform .45s var(--spring), border-color .3s, box-shadow .3s;
+  }
+  .stat:hover { transform: translateY(-4px); border-color: color-mix(in oklab, var(--c, var(--primary)) 40%, transparent); box-shadow: 0 18px 36px -20px color-mix(in oklab, var(--c, var(--primary)) 30%, transparent); }
+  .stat span { font: 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted-fg); }
+  .stat b { display: block; font: 700 22px var(--display); margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .stat small { display: block; font: 10.5px var(--mono); color: var(--muted-fg); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat.bad { --c: var(--red); } .stat.bad b { color: var(--red); }
+  .stat.warn { --c: var(--primary); } .stat.warn b { color: var(--primary); }
+
+  /* radar with Puff, as on the homepage */
+  .side { display: flex; flex-direction: column; align-items: center; min-height: 0; }
+  .radar { position: relative; width: min(100%, 320px); aspect-ratio: 1; flex: none; }
+  .radar > div { position: absolute; border-radius: 50%; transition: border-color .6s, background .6s; }
+  .r1 { inset: 0; border: 1px solid color-mix(in oklab, var(--state) 22%, transparent); background: radial-gradient(circle, color-mix(in oklab, var(--state) 9%, transparent), transparent 65%); }
+  .r2 { inset: 14%; border: 1px solid color-mix(in oklab, var(--state) 13%, transparent); }
+  .r3 { inset: 30%; border: 1px solid color-mix(in oklab, var(--state) 9%, transparent); }
+  .radar .h, .radar .v { position: absolute; background: color-mix(in oklab, var(--state) 9%, transparent); }
+  .radar .h { left: 0; right: 0; top: 50%; height: 1px; } .radar .v { top: 0; bottom: 0; left: 50%; width: 1px; }
+  .sweep { inset: 0; background: conic-gradient(from 0deg, transparent 0deg, transparent 300deg, color-mix(in oklab, var(--state) 24%, transparent) 360deg); animation: sweep 5s linear infinite; }
+  body.scanning .sweep { animation-duration: 1.6s; }
+  @keyframes sweep { to { transform: rotate(360deg); } }
+  .blip { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px var(--mint); animation: blip 3s ease-in-out infinite; }
+  .blip:nth-of-type(2) { animation-delay: 1s; } .blip:nth-of-type(3) { animation-delay: 2s; }
+  body.threat .blip { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  @keyframes blip { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.15); } }
+  .puff { position: absolute; inset: 8%; width: 84%; animation: float 6s ease-in-out infinite; }
+  body.scanning .puff { animation-duration: 2.4s; }
+  @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+
+  /* terminal log card: live scan log + detections with actions */
+  .log {
+    position: relative; z-index: 1; margin-top: -24px; width: min(100%, 430px); border-radius: 10px; border: 1px solid var(--border);
+    background: rgb(19 23 27 / .92); backdrop-filter: blur(8px); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .6);
+    padding: 8px 6px 8px 12px; font: 12px/1.7 var(--mono); max-height: 190px; overflow-y: auto;
+  }
+  .log p { position: relative; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 4px; border-radius: 6px; animation: in .4s var(--spring); }
+  .log p.act:hover { background: rgb(255 255 255 / .03); }
+  .log .ok { color: var(--mint); } .log .warn { color: var(--primary); } .log .bad { color: var(--red); } .log .m { color: var(--muted-fg); }
+  .log p.gone { opacity: .45; text-decoration: line-through; }
+  .acts { position: absolute; right: 2px; top: 1px; display: none; gap: 4px; }
+  .log p.act:hover .acts { display: flex; }
+  .acts button, .qitem button {
+    font: 600 10.5px var(--mono); padding: 1px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--card); color: var(--muted-fg);
+    transition: color .2s, border-color .2s, background .2s;
+  }
+  .acts button:hover, .qitem button:hover { color: var(--primary); border-color: rgb(232 178 104 / .5); }
+  .acts button.q:hover, .qitem button.del:hover { color: var(--red); border-color: rgb(224 127 116 / .5); }
+  .cursor { display: inline-block; width: 7px; height: 13px; background: var(--muted-fg); vertical-align: -2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @keyframes in { from { opacity: 0; transform: translateY(6px); } }
+  .log::-webkit-scrollbar, .qlist::-webkit-scrollbar { width: 6px; }
+  .log::-webkit-scrollbar-thumb, .qlist::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+
+  /* quarantine view */
+  #qView { padding: 26px 48px 24px; display: flex; flex-direction: column; }
+  #qView h1 { font-size: 34px; }
+  .qlist { margin-top: 20px; flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+  .qitem {
+    display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 14px 16px; border-radius: 14px;
+    background: var(--card); border: 1px solid var(--border); animation: in .4s var(--spring); transition: transform .45s var(--spring), border-color .3s, opacity .3s;
+  }
+  .qitem:hover { transform: translateY(-2px); border-color: rgb(224 127 116 / .3); }
+  .qitem.out { opacity: 0; transform: translateX(20px); }
+  .qicon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; color: var(--red); background: rgb(224 127 116 / .08); border: 1px solid rgb(224 127 116 / .18); }
+  .qicon svg { width: 22px; height: 22px; }
+  .qitem b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qitem .meta { font: 11.5px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qitem .meta .r { color: var(--red); }
+  .qitem .row { display: flex; gap: 6px; }
+  .qitem button { font-size: 11.5px; padding: 5px 10px; border-radius: 8px; }
+  .empty { margin: auto; text-align: center; color: var(--muted-fg); }
+  .empty img { width: 150px; opacity: .9; animation: float 6s ease-in-out infinite; }
+
+  /* toast (real-time detections, errors) */
+  .toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 10px; z-index: 10; width: 360px; }
+  .toast {
+    padding: 14px 16px; border-radius: 14px; background: #171c21; border: 1px solid rgb(224 127 116 / .35);
+    box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .5s var(--spring); transition: opacity .3s, transform .3s;
+  }
+  .toast.info { border-color: var(--border); }
+  .toast.out { opacity: 0; transform: translateX(30px); }
+  .toast b { display: block; font-weight: 700; } .toast b em { font-style: normal; color: var(--red); }
+  .toast p { font: 11.5px var(--mono); color: var(--muted-fg); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toast .row { display: flex; gap: 8px; margin-top: 10px; }
+  .toast .btn { height: 32px; padding: 0 12px; font-size: 13px; border-radius: 9px; }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(16px) scale(.96); } }
+
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="logo"><img src="assets/mark.svg" alt=""><b>Spiny<span>kit</span></b></div>
+    <nav>
+      <a class="on" data-view="scanView">Scan</a>
+      <a data-view="qView">Quarantine <small id="qCount">0</small></a>
+      <a id="upd" title="Download the latest signatures">Updates <small id="updTag">–</small></a>
+      <a class="soon">Pro <small>soon</small></a>
+    </nav>
+    <div class="local" id="rtBadge" title="Downloads and Desktop are checked as files arrive, while this app is open"><span class="dot"></span><span id="rtText">real-time on</span></div>
+  </div>
+</header>
+
+<section class="view" id="scanView">
+  <div>
+    <p class="eyebrow">Antivirus · v0.5</p>
+    <div class="swap" id="text">
+      <h1 id="head"></h1>
+      <p class="sub" id="sub"></p>
+    </div>
+    <div class="btns">
+      <button class="btn primary" id="quick" disabled title="Running programs, Downloads, Desktop and Startup">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Quick scan</button>
+      <button class="btn ghost" id="full" disabled title="Every file on your fixed disks. The first run takes a while; later runs reuse the cache.">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Full scan</button>
+      <button class="btn ghost" id="custom" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Folder</button>
+      <button class="btn danger" id="qall">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine all</button>
+    </div>
+    <div class="toggles">
+      <label class="toggle" title="Check new files in Downloads and Desktop as they arrive"><input type="checkbox" id="realtime"><span class="switch"></span>Real-time</label>
+      <label class="toggle" title="Run a quick scan when the app opens and the last one is over a day old"><input type="checkbox" id="daily"><span class="switch"></span>Daily scan</label>
+      <label class="toggle" title="Ask CIRCL hashlookup about programs. Only SHA-1 hashes are sent, never files."><input type="checkbox" id="cloud"><span class="switch"></span>Cloud check</label>
+      <label class="toggle" id="autoWrap" title="Open minimized when you sign in, so real-time watching keeps running"><input type="checkbox" id="autostart"><span class="switch"></span>Start with Windows</label>
+    </div>
+    <p class="hint">Cloud check sends only SHA-1 hashes of programs to CIRCL, never the files.</p>
+    <div class="progress"><div class="prow"><div class="track"><i></i></div><button class="stop" id="stop">Stop</button></div><div class="now" id="now"></div></div>
+    <div class="stats">
+      <div class="stat"><span>Signatures</span><b id="sigs">–</b><small id="rules">loading…</small></div>
+      <div class="stat" style="--c: var(--mint)"><span>Scanned</span><b id="files">0</b><small id="last">never</small></div>
+      <div class="stat" style="--c: var(--mint)" id="threatCard"><span>Threats</span><b id="threats">0</b><small>hash · YARA · cloud</small></div>
+      <div class="stat" style="--c: var(--mint)" id="suspCard"><span>Suspicious</span><b id="susp">0</b><small>heuristics</small></div>
+    </div>
+  </div>
+
+  <div class="side">
+    <div class="radar">
+      <div class="r1"></div><div class="r2"></div><div class="r3"></div>
+      <span class="h"></span><span class="v"></span>
+      <div class="sweep"></div>
+      <span class="blip" style="left:18%;top:24%"></span><span class="blip" style="left:78%;top:30%"></span><span class="blip" style="left:70%;top:76%"></span>
+      <img class="puff" src="assets/mascot.svg" alt="Puff the pufferfish on watch">
+    </div>
+    <div class="log" id="log"><p><span class="m">$ waiting for a scan</span> <span class="cursor"></span></p></div>
+  </div>
+</section>
+
+<section class="view hidden" id="qView">
+  <p class="eyebrow">Quarantine</p>
+  <h1>Locked away, <em style="font-style:normal;color:var(--primary)">not deleted</em></h1>
+  <p class="sub">Quarantined files are scrambled so they can't run. Restore one if it was a false alarm (it won't be flagged again), or delete it for good.</p>
+  <div class="qlist" id="qlist"></div>
+</section>
+
+<div class="toasts" id="toasts"></div>
+
+<template id="qtpl">
+  <div class="qitem">
+    <div class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
+    <div><b></b><div class="meta"><span class="r"></span> · <span class="p"></span></div></div>
+    <div class="row"><button class="res">Restore</button><button class="del">Delete</button></div>
+  </div>
+</template>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const api = () => pywebview.api;
+  const TEXT = {
+    idle: ['Run your <em>first scan</em>', 'Quick scan checks running programs (on disk and in memory), Downloads, Desktop and Startup with malware hashes, YARA rules and heuristics, all on this device.'],
+    scanning: ['Puff is <em>scanning</em>…', 'Hashing files, running YARA rules and opening zip, rar, 7z and iso archives on this device.'],
+    clean: ['No known <em>threats</em> found', 'Every file passed the hash list, YARA rules and heuristics. New, unknown malware can still slip through.'],
+    threat: ['', 'These files match known malware. Quarantine them: they are locked away and can be restored later.'],
+    warn: ['', 'No known malware, but these files look risky. Open them only if you trust where they came from.'],
+    stopped: ['Scan <em>stopped</em>', 'Results so far are listed. Run the scan again any time; unchanged files are skipped next time.'],
+  };
+  const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
+  let threats = 0, susp = 0, found = [];  // found: open findings of the current scan [{kind, name, path, row}]
+
+  function setState(state, head = TEXT[state][0], sub = TEXT[state][1]) {
+    document.body.className = state;
+    for (const id of ['quick', 'full', 'custom']) $(id).disabled = state === 'scanning';
+    const t = $('text');
+    t.classList.add('out');
+    clearTimeout(t._swap);  // a fast scan must not end on stale "scanning" text
+    t._swap = setTimeout(() => { $('head').innerHTML = head; $('sub').textContent = sub; t.classList.remove('out'); }, 180);
+  }
+
+  // Smooth count-up for stat numbers.
+  function countTo(el, to) {
+    const from = parseInt(el.textContent.replace(/\D/g, '')) || 0, t0 = performance.now();
+    cancelAnimationFrame(el._raf);
+    const step = now => {
+      const k = Math.min(1, (now - t0) / 500), e = 1 - Math.pow(1 - k, 3);
+      el.textContent = Math.round(from + (to - from) * e).toLocaleString();
+      if (k < 1) el._raf = requestAnimationFrame(step);
+    };
+    el._raf = requestAnimationFrame(step);
+  }
+
+  function log(cls, tag, msg) {
+    const p = document.createElement('p');
+    p.innerHTML = `<span class="${cls}"></span> <span class="m"></span>`;
+    p.children[0].textContent = tag;
+    p.children[1].textContent = msg;  // textContent: file names are untrusted
+    p.title = msg;
+    $('log').append(p);
+    $('log').scrollTop = $('log').scrollHeight;
+    return p;
+  }
+
+  function toast(title, msg, actions = [], kind = '') {
+    const t = document.createElement('div');
+    t.className = 'toast ' + kind;
+    t.innerHTML = '<b></b><p></p><div class="row"></div>';
+    t.children[0].innerHTML = title;
+    t.children[1].textContent = msg;
+    t.title = msg;
+    const close = () => { t.classList.add('out'); setTimeout(() => t.remove(), 300); };
+    for (const [label, cls, fn] of [...actions, ['Dismiss', 'ghost', () => {}]]) {
+      const b = document.createElement('button');
+      b.className = 'btn ' + cls;
+      b.textContent = label;
+      b.onclick = async () => { await fn(); close(); };
+      t.children[2].append(b);
+    }
+    $('toasts').append(t);
+    setTimeout(close, 15000);
+  }
+
+  // Quarantine / ignore one finding; marks every log row for the same file.
+  async function act(path, name, how) {
+    const res = how === 'q' ? await api().quarantine(path, name) : await api().ignore(path);
+    if (!res.ok) return toast('Could not do that', res.error, [], 'info');
+    const file = path.split(' > ')[0];
+    for (const f of found.filter(f => f.path.split(' > ')[0] === file)) {
+      f.done = true;
+      f.row.classList.add('gone');
+      f.row.querySelector('.acts')?.remove();
+    }
+    log(how === 'q' ? 'ok' : 'm', how === 'q' ? '[moved]' : '[ignored]', file);
+    if (how === 'q') $('qCount').textContent = res.count;
+  }
+
+  function ago(ts) {
+    if (!ts) return 'never';
+    const m = Math.round((Date.now() / 1000 - ts) / 60);
+    return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+  }
+
+  function showInfo(info) {
+    countTo($('sigs'), info.hashes + (info.clam || 0));  // known-malware hashes + ClamAV hash/section signatures
+    const rules = info.rules + (info.deep || 0);  // YARA Forge + converted ClamAV body rules (manual scans)
+    $('rules').textContent = rules ? `+ ${rules.toLocaleString()} rules` : 'no YARA rules yet';
+    $('updTag').textContent = ago(info.updated);
+    $('qCount').textContent = info.quarantined;
+    for (const k of ['cloud', 'realtime', 'daily', 'autostart']) $(k).checked = info[k];
+    $('autoWrap').style.display = info.windows ? '' : 'none';
+    showRealtime(info.realtime);
+  }
+
+  function showRealtime(on) {
+    $('rtBadge').classList.toggle('off', !on);
+    $('rtText').textContent = on ? 'real-time on' : 'real-time off';
+  }
+
+  // Called from the engine.
+  window.ui = {
+    progress(n, path) { countTo($('files'), n); $('now').textContent = path; },
+    finding(kind, name, path) {
+      if (kind === 'info') return log('warn', '[info]', `${name} · ${path}`);
+      if (kind === 'threat') { countTo($('threats'), ++threats); $('threatCard').classList.add('bad'); }
+      else { countTo($('susp'), ++susp); $('suspCard').classList.add('warn'); }
+      const row = log(kind === 'threat' ? 'bad' : 'warn', kind === 'threat' ? '[threat]' : '[susp]', `${name} · ${path}`);
+      row.classList.add('act');
+      row.insertAdjacentHTML('beforeend', '<span class="acts"><button class="q">Quarantine</button><button class="i">Ignore</button></span>');
+      row.querySelector('.q').onclick = () => act(path, name, 'q');
+      row.querySelector('.i').onclick = () => act(path, name, 'i');
+      found.push({ kind, name, path, row });
+    },
+    done(n, error) {
+      ui.progress(n, '');
+      $('last').textContent = 'at ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+      if (error === 'stopped') { log('warn', '[stop]', `stopped after ${plural(n, 'file')}`); return setState('stopped'); }
+      if (error) { log('bad', '[fail]', error); setState('idle', 'Scan <em>failed</em>', error); return; }
+      log(threats ? 'bad' : susp ? 'warn' : 'ok', threats ? '[done]' : susp ? '[warn]' : '[ ok ]',
+          `${plural(n, 'file')} · ${plural(threats, 'threat')} · ${susp} suspicious`);
+      if (threats) setState('threat', `${plural(threats, 'threat')} <em>found</em>`);
+      else if (susp) setState('warn', `${susp} suspicious <em>file${susp === 1 ? '' : 's'}</em>`);
+      else setState('clean');
+    },
+    updated(info, error) {
+      $('upd').classList.remove('busy');
+      showInfo(info);
+      if (error) log('bad', '[fail]', `Update failed: ${error}`);
+      else log('ok', '[ ok ]', `Signatures updated · ${(info.hashes + (info.clam || 0)).toLocaleString()} signatures · ${(info.rules + (info.deep || 0)).toLocaleString()} rules (${info.release})`);
+    },
+    realtime(findings) {
+      const [kind, name, path] = findings[0];
+      const file = path.split(' > ')[0];
+      log(kind === 'threat' ? 'bad' : 'warn', '[live]', `${name} · ${path}`);
+      toast(kind === 'threat' ? 'New download is <em>malware</em>' : 'New download looks <em>suspicious</em>', `${name} · ${file}`, [
+        ['Quarantine', 'danger', () => act(path, name, 'q')],
+        ['Ignore', 'ghost', () => act(path, name, 'i')],
+      ]);
+    },
+  };
+
+  function update() {
+    if ($('upd').classList.contains('busy')) return;
+    $('upd').classList.add('busy');
+    $('updTag').textContent = 'updating';
+    log('m', '$', 'spinyscan update');
+    api().update();
+  }
+
+  async function start(call, label) {
+    threats = susp = 0;
+    found = [];
+    const prev = [document.body.className, $('head').innerHTML, $('sub').textContent];
+    setState('scanning');
+    // reset before the call: the scan thread may push results before call() resolves
+    $('log').innerHTML = '';
+    log('m', '$', `spinyscan ${label}`);
+    $('files').textContent = $('threats').textContent = $('susp').textContent = '0';
+    $('threatCard').classList.remove('bad');
+    $('suspCard').classList.remove('warn');
+    $('now').textContent = '';
+    if (!await call()) { setState(...prev); log('m', '$', 'cancelled'); }  // folder dialog cancelled
+  }
+
+  async function quarantineAll() {
+    for (const f of found.filter(f => f.kind === 'threat' && !f.done)) await act(f.path, f.name, 'q');
+  }
+
+  // views
+  async function show(id) {
+    for (const a of document.querySelectorAll('nav a[data-view]')) a.classList.toggle('on', a.dataset.view === id);
+    for (const v of document.querySelectorAll('.view')) v.classList.toggle('hidden', v.id !== id);
+    const v = $(id);
+    v.classList.add('enter');
+    requestAnimationFrame(() => requestAnimationFrame(() => v.classList.remove('enter')));
+    if (id === 'qView') renderQuarantine(await api().quarantine_list());
+  }
+
+  function renderQuarantine(items) {
+    const list = $('qlist');
+    list.innerHTML = '';
+    $('qCount').textContent = items.length;
+    if (!items.length) {
+      list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>Nothing in quarantine. Puff is bored.</p></div>';
+      return;
+    }
+    for (const it of items) {
+      const el = $('qtpl').content.firstElementChild.cloneNode(true);
+      el.querySelector('b').textContent = it.path.split(/[\\/]/).pop();
+      el.querySelector('.r').textContent = it.reason;
+      el.querySelector('.p').textContent = `${it.path} · ${new Date(it.time * 1000).toLocaleString()}`;
+      el.title = it.path;
+      const gone = async (res, msg) => {
+        if (!res.ok) return toast('Could not do that', res.error, [], 'info');
+        el.classList.add('out');
+        setTimeout(async () => renderQuarantine(await api().quarantine_list()), 300);
+        toast(msg, it.path, [], 'info');
+      };
+      el.querySelector('.res').onclick = async () => gone(await api().restore(it.id), 'Restored');
+      el.querySelector('.del').onclick = async () => {
+        if (confirm(`Delete ${it.path.split(/[\\/]/).pop()} for good? This can't be undone.`)) gone(await api().forget(it.id), 'Deleted for good');
+      };
+      list.append(el);
+    }
+  }
+
+  $('head').innerHTML = TEXT.idle[0];
+  $('sub').textContent = TEXT.idle[1];
+  window.addEventListener('pywebviewready', async () => {
+    const info = await api().info();
+    showInfo(info);
+    $('quick').onclick = () => start(() => api().quick_scan(), 'quick');
+    $('full').onclick = () => start(() => api().full_scan(), 'full');
+    $('custom').onclick = () => start(() => api().choose_and_scan(), 'folder');
+    $('stop').onclick = () => api().stop();
+    $('qall').onclick = quarantineAll;
+    $('upd').onclick = update;
+    for (const k of ['cloud', 'realtime', 'daily', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
+    for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
+    for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
+    if (info.stale) update();                 // signatures older than a day, or never downloaded
+    if (info.due) $('quick').click();          // daily quick scan
+  });
+</script>
+</body>
+</html>

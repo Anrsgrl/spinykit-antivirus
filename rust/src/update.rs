@@ -1,0 +1,205 @@
+//! Downloads and loads signatures; the optional cloud check. HTTP goes through Windows' own curl.exe,
+//! so the app needs no TLS library of its own.
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+use crate::engine::{Clam, Known, Sigs, build_clam_index};
+use crate::store::{now, read_json, write_json};
+
+const HASH_URLS: [&str; 2] = [
+    "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-aa.txt",
+    "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-ab.txt",
+];
+const YARA_RELEASE: &str = "https://api.github.com/repos/YARAHQ/yara-forge/releases/latest";
+const CLOUD_URL: &str = "https://hashlookup.circl.lu/bulk/sha1";
+pub const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+const BUNDLED_HASHES: &str = include_str!("../../hashes.txt");
+
+pub fn fetch(url: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    use std::os::windows::process::CommandExt;
+    let curl = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\curl.exe");
+    let mut cmd = Command::new(curl);
+    cmd.args(["-sSfL", "--max-time", "300", "-A", "spinykit-antivirus", url]).creation_flags(0x0800_0000)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    if body.is_some() {
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]).stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    if let (Some(b), Some(mut stdin)) = (body, child.stdin.take()) {
+        stdin.write_all(b)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(out.stdout)
+}
+
+/// Compiles YARA Forge one rule at a time, so the few rules YARA-X doesn't accept are skipped instead of
+/// failing the whole set. Returns the rules and how many were skipped.
+pub fn compile_rules(src: &str) -> (yara_x::Rules, usize) {
+    let imports: Vec<&str> = src.lines().filter(|l| l.trim_start().starts_with("import ")).collect();
+    let imports = imports.join("\n");
+    let (mut chunks, mut cur) = (vec![], String::new());
+    for line in src.lines().filter(|l| !l.trim_start().starts_with("import ")) {
+        let t = line.trim_start();
+        let starts = ["rule ", "private rule ", "global rule ", "global private rule "].iter().any(|k| t.starts_with(k));
+        if starts && !cur.trim().is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    chunks.push(cur);
+    let mut compiler = yara_x::Compiler::new();
+    compiler.relaxed_re_syntax(true);
+    let chunks: Vec<String> = chunks.into_iter().filter(|c| c.contains("rule ")).collect();
+    // batches of 500 are fast; a batch with a bad rule is retried one rule at a time
+    // (rules of the batch that already went in fail again as duplicates, which is harmless)
+    for batch in chunks.chunks(500) {
+        if compiler.add_source(format!("{imports}\n{}", batch.concat()).as_str()).is_err() {
+            for c in batch {
+                let _ = compiler.add_source(format!("{imports}\n{c}").as_str());
+            }
+        }
+    }
+    let rules = compiler.build();
+    let skipped = chunks.len().saturating_sub(rules.iter().len());
+    (rules, skipped)
+}
+
+fn cvd_version(path: &Path) -> io::Result<String> {
+    let mut head = [0u8; 100];
+    std::fs::File::open(path)?.read_exact(&mut head)?;
+    String::from_utf8_lossy(&head).split(':').nth(2).map(String::from).ok_or_else(|| io::Error::other("bad CVD header"))
+}
+
+/// Indexes the ClamAV main/daily databases in <data>/clamav into a new folder (the old one may still be mapped
+/// by a running scan). shortcut: does not download them; ClamAV's CDN only serves its official tools, so
+/// updates need our own mirror (NEEDS.md #8). Until then it reuses CVDs fetched by the Python cvdupdate.
+pub fn update_clam(dir: &Path) -> io::Result<(String, String, usize)> {
+    let cvd = dir.join("clamav");
+    let version = format!("{}-{}", cvd_version(&cvd.join("main.cvd"))?, cvd_version(&cvd.join("daily.cvd"))?);
+    let folder = dir.join(format!("clam-{version}"));
+    let count = if folder.join("names.txt").exists() {
+        Clam::open(&folder)?.len()
+    } else {
+        let tmp = dir.join(format!("clam-{version}.tmp"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let n = build_clam_index(&cvd, &tmp)?;
+        std::fs::rename(&tmp, &folder)?;
+        n
+    };
+    Ok((folder.file_name().unwrap().to_string_lossy().into(), version, count))
+}
+
+/// Downloads the hash list and YARA Forge core rules, validates them, then swaps them in atomically.
+pub fn update_signatures(dir: &Path) -> Result<Value, String> {
+    let e = |x: io::Error| x.to_string();
+    std::fs::create_dir_all(dir).map_err(e)?;
+    let mut hashes = std::collections::BTreeSet::from([EICAR.to_string()]);
+    for url in HASH_URLS {
+        let text = String::from_utf8_lossy(&fetch(url, None).map_err(e)?).to_lowercase();
+        hashes.extend(text.split_whitespace().filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())).map(String::from));
+    }
+    if hashes.len() < 10_000 {
+        return Err(format!("Hash list looks broken ({} entries), kept the old one", hashes.len()));
+    }
+
+    let release: Value = serde_json::from_slice(&fetch(YARA_RELEASE, None).map_err(e)?).map_err(|x| x.to_string())?;
+    let asset = release["assets"].as_array().into_iter().flatten()
+        .find(|a| a["name"] == "yara-forge-rules-core.zip").and_then(|a| a["browser_download_url"].as_str())
+        .ok_or("YARA Forge release has no core rules")?;
+    let mut z = zip::ZipArchive::new(io::Cursor::new(fetch(asset, None).map_err(e)?)).map_err(|x| x.to_string())?;
+    let name = z.file_names().flatten().find(|n| n.ends_with(".yar")).ok_or("no .yar in YARA Forge zip")?.to_string();
+    let mut src = String::new();
+    z.by_name(&name).map_err(|x| x.to_string())?.read_to_string(&mut src).map_err(e)?;
+    let (rules, skipped) = compile_rules(&src);
+    if rules.iter().len() < 1000 {
+        return Err(format!("Only {} YARA rules compiled, kept the old ones", rules.iter().len()));
+    }
+    // ClamAV body/logical signatures: a separate set, loaded only for manual scans (it needs ~550 MB of RAM)
+    let clam = crate::clamyara::convert(&dir.join("clamav")).map(|(src, ok, total)| {
+        let (deep, _) = compile_rules(&src);
+        (deep, ok, total)
+    });
+
+    let save = |name: &str, bytes: &[u8]| -> Result<(), String> {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, bytes).map_err(e)?;
+        std::fs::rename(&tmp, dir.join(name)).map_err(e)
+    };
+    save("hashes.txt", (hashes.iter().cloned().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
+    save("rules.yrx", &rules.serialize().map_err(|x| x.to_string())?)?;
+    if let Ok((deep, _, _)) = &clam {
+        save("clam.yrx", &deep.serialize().map_err(|x| x.to_string())?)?;
+    }
+
+    let mut meta = read_json(&dir.join("version.json"));
+    if !meta.is_object() {
+        meta = json!({});
+    }
+    meta["updated"] = json!(now());
+    meta["rules"] = release["tag_name"].clone();
+    meta["hashes"] = json!(hashes.len());
+    meta["rules_skipped"] = json!(skipped);
+    if let Ok((_, ok, total)) = clam {
+        meta["clam_body"] = json!(ok);
+        meta["clam_body_total"] = json!(total);
+    }
+    match update_clam(dir) {
+        Ok((folder, version, count)) => {
+            meta["clam_dir"] = json!(folder);
+            meta["clam"] = json!(version);
+            meta["clam_count"] = json!(count);
+        }
+        Err(x) => meta["clam_error"] = json!(x.to_string()), // keep the previous ClamAV index
+    }
+    write_json(&dir.join("version.json"), &meta).map_err(e)?;
+    Ok(meta)
+}
+
+/// `deep` also loads the ClamAV body/logical rules (manual scans only).
+pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
+    let known = Known::parse(&std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_else(|_| BUNDLED_HASHES.into()));
+    let load = |name: &str| match std::fs::read(dir.join(name)).map(|b| yara_x::Rules::deserialize(&b)) {
+        Ok(Ok(r)) => Some(r),
+        Ok(Err(e)) => { eprintln!("{name}: {e}"); None }
+        Err(e) => { eprintln!("{name}: {e}"); None }
+    };
+    let rules = load("rules.yrx");
+    let deep = if deep { load("clam.yrx") } else { None };
+    let meta = read_json(&dir.join("version.json"));
+    let folder = dir.join(meta["clam_dir"].as_str().unwrap_or("-"));
+    for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = old.file_name().to_string_lossy().to_string();
+        if n.starts_with("clam-") && old.path() != folder {
+            let _ = std::fs::remove_dir_all(old.path()); // leftovers from earlier updates; may fail while mapped
+        }
+    }
+    let clam = Clam::open(&folder).ok();
+    let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
+    let ver = if deep.is_some() { ver + "|deep" } else { ver }; // cached hits from a lighter scan don't count
+    Sigs { known, rules, deep, clam, ver }
+}
+
+/// Asks CIRCL hashlookup about SHA-1 hashes (only hashes are sent). Returns {sha1: source that flags it}.
+pub fn cloud_lookup(sha1s: &[String]) -> io::Result<HashMap<String, String>> {
+    let mut bad = HashMap::new();
+    for chunk in sha1s.chunks(500) {
+        let body = json!({"hashes": chunk}).to_string();
+        let reply: Value = serde_json::from_slice(&fetch(CLOUD_URL, Some(body.as_bytes()))?).map_err(io::Error::other)?;
+        for entry in reply.as_array().into_iter().flatten() {
+            if let (Some(src), Some(sha1)) = (entry.get("KnownMalicious"), entry["SHA-1"].as_str()) {
+                if !src.is_null() && src != false {
+                    bad.insert(sha1.to_lowercase(), src.as_str().map_or_else(|| src.to_string(), String::from));
+                }
+            }
+        }
+    }
+    Ok(bad)
+}

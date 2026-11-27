@@ -1,0 +1,149 @@
+//! Our data folder: settings, quarantine, ignore list. Same files and formats as the Python version.
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("SPINYKIT_DATA") // tests point this at a temp folder
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Spinykit"))
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+pub fn read_json(path: &Path) -> Value {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+pub fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, value.to_string())?;
+    std::fs::rename(tmp, path)
+}
+
+// --- quarantine: files are stored XOR-scrambled so they can't run or be opened ------------
+
+fn scramble(data: &mut [u8]) {
+    data.iter_mut().for_each(|b| *b ^= 0x5A);
+}
+
+/// Moves a file into quarantine. For a finding inside an archive ("a.zip > x.exe") the whole archive moves.
+/// shortcut: reads the whole file into memory; fine for malware-sized files, stream it if huge files show up.
+pub fn quarantine(path: &str, reason: &str, qdir: &Path) -> io::Result<String> {
+    let real = path.split(" > ").next().unwrap_or(path);
+    let mut data = std::fs::read(real)?;
+    let digest = hex::encode(Sha256::digest(&data));
+    let qid = format!("{}-{}", (now() * 1000.0) as u64, &digest[..12]);
+    std::fs::create_dir_all(qdir)?;
+    let size = data.len();
+    scramble(&mut data);
+    std::fs::write(qdir.join(format!("{qid}.bin")), &data)?;
+    if std::fs::remove_file(real).is_err() {
+        // in use or no permission: keep the original, drop our copy
+        let _ = std::fs::remove_file(qdir.join(format!("{qid}.bin")));
+        let name = Path::new(real).file_name().unwrap_or_default().to_string_lossy();
+        return Err(io::Error::other(format!("Could not move {name}: close any program using it and try again")));
+    }
+    write_json(&qdir.join(format!("{qid}.json")),
+               &json!({"path": real, "reason": reason, "time": now(), "size": size, "sha256": digest}))?;
+    Ok(qid)
+}
+
+pub fn list_quarantine(qdir: &Path) -> Vec<Value> {
+    let mut items: Vec<Value> = std::fs::read_dir(qdir).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let mut v = read_json(&e.path());
+            v.as_object_mut()?.insert("id".into(), e.path().file_stem()?.to_string_lossy().into());
+            Some(v)
+        })
+        .collect();
+    items.sort_by(|a, b| b["time"].as_f64().partial_cmp(&a["time"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+    items
+}
+
+/// Puts a quarantined file back (beside the original name if that name is taken) and ignores it from now on.
+pub fn restore(qid: &str, qdir: &Path, ignore_file: &Path) -> io::Result<String> {
+    let meta = read_json(&qdir.join(format!("{qid}.json")));
+    let (Some(path), Some(sha)) = (meta["path"].as_str(), meta["sha256"].as_str()) else {
+        return Err(io::Error::other("Quarantine item not found"));
+    };
+    let mut target = PathBuf::from(path);
+    if target.exists() {
+        let stem = target.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let ext = target.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        target.set_file_name(format!("{stem} (restored){ext}"));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut data = std::fs::read(qdir.join(format!("{qid}.bin")))?;
+    scramble(&mut data);
+    std::fs::write(&target, data)?;
+    add_ignore(sha, ignore_file)?;
+    forget(qid, qdir);
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Deletes a quarantined file for good.
+pub fn forget(qid: &str, qdir: &Path) {
+    for ext in ["bin", "json"] {
+        let _ = std::fs::remove_file(qdir.join(format!("{qid}.{ext}")));
+    }
+}
+
+pub fn load_ignore(file: &Path) -> HashSet<String> {
+    serde_json::from_value(read_json(file)).unwrap_or_default()
+}
+
+pub fn add_ignore(sha256: &str, file: &Path) -> io::Result<()> {
+    let mut all: BTreeSet<String> = load_ignore(file).into_iter().collect();
+    all.insert(sha256.to_string());
+    write_json(file, &json!(all))
+}
+
+// --- real-time watch ----------------------------------------------------------------------
+
+const WATCH_DEPTH: usize = 2; // watched folders are polled this many subfolder levels deep
+const PARTIAL: &[&str] = &[".crdownload", ".part", ".partial", ".download", ".tmp"]; // browsers still writing
+
+/// (size, mtime) and whether the file was already handed out.
+pub type PollState = HashMap<PathBuf, ((u64, u128), bool)>;
+
+/// One pass over `dirs`. Returns files that are new or changed and have stopped changing since the previous
+/// pass, so half-downloaded files are not scanned. With `baseline`, files already there are just remembered.
+pub fn poll(dirs: &[PathBuf], state: &mut PollState, baseline: bool) -> Vec<PathBuf> {
+    let (mut fresh, mut ready) = (PollState::new(), vec![]);
+    for d in dirs {
+        for e in walkdir::WalkDir::new(d).max_depth(WATCH_DEPTH + 1).into_iter().flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if !e.file_type().is_file() || PARTIAL.iter().any(|p| name.ends_with(p)) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            let sig = (meta.len(), mtime);
+            let p = e.into_path();
+            let entry = match state.get(&p) {
+                _ if baseline => (sig, true),
+                Some(&(old, done)) if old == sig => {
+                    if !done {
+                        ready.push(p.clone());
+                    }
+                    (sig, true)
+                }
+                _ => (sig, false), // new or still being written: wait one more pass
+            };
+            fresh.insert(p, entry);
+        }
+    }
+    *state = fresh;
+    ready
+}
