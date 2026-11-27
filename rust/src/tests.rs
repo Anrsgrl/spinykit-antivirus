@@ -1010,3 +1010,21 @@ fn upx_packed_program_is_scanned_unpacked() {
     let found = run(&d, &s, None, &HashSet::new());
     assert!(found.contains(&t("threat", "YARA: Spiny_Twice (inside UPX-packed code)", "packed.exe")), "{found:?}");
 }
+
+#[test]
+fn package_folders_and_weak_yara_rules_are_gentle() {
+    let d = tmp();
+    let pkg = d.join(r"node_modules\core-js\modules");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("es.array.zip.js"), b"module.exports = 1;").unwrap();
+    std::fs::write(pkg.join("reinstall_win.ps1"), b"$wc.Downloadfile($url, $msi)\r\nStart-Process msiexec.exe -Wait").unwrap();
+    std::fs::write(pkg.join("evil.ps1"), b"vssadmin delete shadows /all /quiet").unwrap();
+    std::fs::write(d.join("loose.ps1"), b"vssadmin delete shadows /all /quiet").unwrap();
+    std::fs::write(d.join("obf.ps1"), b"xx SPINY_WEAK xx").unwrap();
+    let s = sigs(Some(r#"rule Weak_Test { meta: score = 60 strings: $a = "SPINY_WEAK" condition: $a }"#));
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [
+        t("suspicious", "Script: Deletes shadow copies (ransomware)", "node_modules/core-js/modules/evil.ps1"),
+        t("suspicious", "Suspicious YARA: Weak_Test", "obf.ps1"),
+        t("threat", "Script: Deletes shadow copies (ransomware)", "loose.ps1"),
+    ]);
+}

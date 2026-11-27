@@ -300,7 +300,9 @@ fn shown_name(m: &yara_x::Rule) -> String {
             }
         }
     }
-    format!("YARA: {}", m.identifier())
+    // YARA Forge scores its rules; below 70 they flag traits legit software has too (obfuscators, hacking tools)
+    let weak = m.metadata().any(|(k, v)| k == "score" && matches!(v, yara_x::MetaValue::Integer(n) if n < 70));
+    format!("{}YARA: {}", if weak { "Suspicious " } else { "" }, m.identifier())
 }
 
 /// One YARA-X scanner per rule set (core, and ClamAV body rules during manual scans). One per thread.
@@ -531,7 +533,7 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
 
 /// PUA (adware, tools) and weaker script patterns are "suspicious"; everything else is a threat.
 fn clam_kind(name: &str) -> &'static str {
-    if name.contains("PUA.") || name.starts_with("Suspicious script") || name.starts_with("Suspicious document") { "suspicious" } else { "threat" }
+    if name.contains("PUA.") || name.starts_with("Suspicious ") { "suspicious" } else { "threat" }
 }
 
 /// Hash list, ClamAV and YARA for one archive member held in memory.
@@ -731,7 +733,8 @@ fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
     let parts: Vec<&str> = name.rsplitn(3, '.').collect(); // reversed: [last, middle, rest]
     if name.contains('\u{202e}') {
         out.push("Hidden extension (RLO trick)");
-    } else if parts.len() == 3 && DOC_EXT.contains(&format!(".{}", parts[1]).as_str()) && LAUNCH_EXT.contains(&format!(".{}", parts[0]).as_str()) {
+    } else if parts.len() == 3 && DOC_EXT.contains(&format!(".{}", parts[1]).as_str()) && LAUNCH_EXT.contains(&format!(".{}", parts[0]).as_str())
+        && !in_package_dir(&path.to_string_lossy()) { // core-js ships es.array.zip.js
         out.push("Double extension");
     }
     if EXEC_EXT.contains(&ext.as_str()) && ![".dll", ".sys", ".lnk", ".jar"].contains(&ext.as_str()) {
@@ -741,6 +744,12 @@ fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// node_modules, Python site-packages, Cargo's registry: code from package managers, not from a download or email.
+fn in_package_dir(path: &str) -> bool {
+    let l = path.to_lowercase();
+    [r"\node_modules\", r"\site-packages\", r"\.cargo\registry\"].iter().any(|d| l.contains(d))
 }
 
 /// Program Files and Windows: only installers with admin rights can write there.
@@ -832,12 +841,14 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     }
     // Office ships macro add-ins (EXPTOOWS.XLA, SOLVSAMP.XLS) in Program Files: macros alone there are no news
     let admin_macros = |h: &String| list_kind == "suspicious" && h == crate::docs::MACROS;
-    for h in entry.hits.iter().filter(|h| !h.starts_with('~') && !admin_macros(h)) {
+    // developer package folders are full of build/install scripts that download and run things
+    let package = in_package_dir(&shown);
+    for h in entry.hits.iter().filter(|h| !h.starts_with('~') && !admin_macros(h) && !(package && h.starts_with("Suspicious script"))) {
         if !(trusted && h.starts_with("ClamAV")) {
             // admin-installed scripts (e.g. Node.js's installer fetching Chocolatey) are only flagged as suspicious
             // and so are ClamAV content rules there: generic ones match localized installer stubs (WinRAR's Turkish SFX)
             let soft = h.starts_with("Script:") || h.starts_with("ClamAV:");
-            let kind = if soft && list_kind == "suspicious" { "suspicious" } else { clam_kind(h) };
+            let kind = if (soft && list_kind == "suspicious") || (package && h.starts_with("Script:")) { "suspicious" } else { clam_kind(h) };
             found.push(finding(kind, h, &shown));
         }
     }
