@@ -167,18 +167,68 @@ fn quarantine_restore_forget() {
 }
 
 #[test]
-fn poll_waits_until_stable_and_sees_subfolders() {
+fn settle_waits_until_stable() {
+    let d = tmp();
+    let f = d.join("new.exe");
+    std::fs::write(&f, b"MZ").unwrap();
+    let mut pending = store::Pending::from([(f.clone(), None), (d.join("gone.exe"), None)]);
+    assert!(store::settle(&mut pending).is_empty()); // first look: maybe still downloading
+    assert_eq!(pending.len(), 1); // vanished file dropped
+    std::fs::write(&f, b"MZ more").unwrap();
+    assert!(store::settle(&mut pending).is_empty()); // still growing
+    assert_eq!(store::settle(&mut pending), [f]);
+    assert!(pending.is_empty()); // handed out once
+}
+
+#[test]
+fn watch_reports_changes_in_subfolders() {
     let d = tmp();
     std::fs::create_dir_all(d.join("a/b")).unwrap();
-    std::fs::write(d.join("old.exe"), b"MZ").unwrap();
-    let mut state = store::PollState::new();
-    let dirs = [d.clone()];
-    assert!(store::poll(&dirs, &mut state, true).is_empty());
-    let f = d.join("a/b/new.exe");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    sys::watch(d.to_path_buf(), true, tx);
+    std::thread::sleep(std::time::Duration::from_millis(200)); // let the watcher start
+    let f = d.join(r"a\b\new.exe");
     std::fs::write(&f, b"MZ").unwrap();
-    assert!(store::poll(&dirs, &mut state, false).is_empty()); // first sighting: maybe still downloading
-    assert_eq!(store::poll(&dirs, &mut state, false), [f]);
-    assert!(store::poll(&dirs, &mut state, false).is_empty()); // handed out once
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(got, f);
+}
+
+#[test]
+fn decoys_are_hidden_valid_docx_and_repaired() {
+    use std::os::windows::fs::MetadataExt;
+    let d = tmp();
+    let (docs, desk) = (d.join("Documents"), d.join("Desktop"));
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&desk).unwrap();
+    let bait = store::decoy_bytes();
+    let dirs = [docs.clone(), desk.clone(), d.join("missing")];
+    let decoys = store::place_decoys(&dirs, &bait);
+    assert_eq!(decoys, [docs.join(store::DECOY), desk.join(store::DECOY)]);
+    for p in &decoys {
+        assert!(std::fs::metadata(p).unwrap().file_attributes() & 2 != 0); // hidden
+        assert!(!store::decoy_changed(p, &bait));
+    }
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&decoys[0]).unwrap()).unwrap();
+    assert!(z.by_name("word/document.xml").is_ok());
+    drop(z);
+    assert!(run(&docs, &sigs(None), None, &HashSet::new()).is_empty()); // our own decoy never looks bad in a scan
+    std::fs::write(&decoys[0], b"encrypted!").unwrap(); // write keeps the hidden attribute
+    std::fs::rename(&decoys[1], desk.join("x.locked")).unwrap();
+    assert!(store::decoy_changed(&decoys[0], &bait) && store::decoy_changed(&decoys[1], &bait));
+    store::place_decoys(&dirs, &bait);
+    assert!(decoys.iter().all(|p| !store::decoy_changed(p, &bait)));
+    assert_eq!(std::fs::read_dir(&desk).unwrap().count(), 2); // no temp file left behind
+}
+
+#[test]
+fn lockers_names_the_process_holding_a_file() {
+    let d = tmp();
+    let f = d.join("held.docx");
+    let held = std::fs::File::create(&f).unwrap();
+    let who = sys::lockers(&f);
+    assert!(who.iter().any(|(pid, exe)| *pid == std::process::id() && exe.to_lowercase().ends_with(".exe")), "{who:?}");
+    drop(held);
+    assert!(sys::lockers(&f).is_empty());
 }
 
 #[test]
@@ -400,3 +450,4 @@ fn known_folders_exist() {
     let [dl, desk, startup] = sys::known_folders().unwrap();
     assert!(dl.is_absolute() && desk.is_absolute() && startup.ends_with("Startup"), "{dl:?} {desk:?} {startup:?}");
 }
+

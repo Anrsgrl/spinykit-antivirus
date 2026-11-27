@@ -230,7 +230,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine all</button>
     </div>
     <div class="toggles">
-      <label class="toggle" title="Check new files in Downloads and Desktop as they arrive"><input type="checkbox" id="realtime"><span class="switch"></span>Real-time</label>
+      <label class="toggle" title="Check new files in Downloads, Desktop, Startup, Temp and AppData as they arrive, and guard documents against ransomware"><input type="checkbox" id="realtime"><span class="switch"></span>Real-time</label>
       <label class="toggle" title="Run a quick scan when the app opens and the last one is over a day old"><input type="checkbox" id="daily"><span class="switch"></span>Daily scan</label>
       <label class="toggle" title="Ask CIRCL hashlookup about programs. Only SHA-1 hashes are sent, never files."><input type="checkbox" id="cloud"><span class="switch"></span>Cloud check</label>
       <label class="toggle" id="autoWrap" title="Open minimized when you sign in, so real-time watching keeps running"><input type="checkbox" id="autostart"><span class="switch"></span>Start with Windows</label>
@@ -410,7 +410,9 @@
       const [kind, name, path] = findings[0];
       const file = path.split(' > ')[0];
       log(kind === 'threat' ? 'bad' : 'warn', '[live]', `${name} · ${path}`);
-      toast(kind === 'threat' ? 'New download is <em>malware</em>' : 'New download looks <em>suspicious</em>', `${name} · ${file}`, [
+      const title = name.startsWith('Ransomware') ? 'Possible <em>ransomware</em> at work'
+        : kind === 'threat' ? 'New file is <em>malware</em>' : 'New file looks <em>suspicious</em>';
+      toast(title, `${name} · ${file}`, [
         ['Quarantine', 'danger', () => act(path, name, 'q')],
         ['Ignore', 'ghost', () => act(path, name, 'i')],
       ]);

@@ -258,23 +258,72 @@ impl App {
         self.js("done", &[json!(n), json!(stopped)]);
     }
 
-    /// Real-time: polls Downloads, Desktop and Startup every 2 s and checks files once they stop changing.
+    /// Real-time: Windows reports every change in the watched folders and a file is checked once it stops changing.
+    /// Downloads, Desktop and Startup: every file. Temp and AppData: only programs, scripts and documents, so
+    /// browsers and apps writing their caches cost nothing. Hidden decoy documents catch ransomware.
     fn watch(&self) {
-        let dirs = engine::quick_dirs();
-        let startup = dirs[2].to_string_lossy().to_lowercase();
-        let downloads = dirs[0].to_string_lossy().to_lowercase();
-        let mut state = store::PollState::new();
-        store::poll(&dirs, &mut state, true); // files already there are the scans' job
+        let full = engine::quick_dirs();
+        let env = |v: &str| std::env::var_os(v).map(PathBuf::from);
+        let extra: Vec<PathBuf> = [env("TEMP"), env("APPDATA"), env("LOCALAPPDATA")].into_iter().flatten().collect();
+        let low = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let under = |p: &std::path::Path, dirs: &[PathBuf]| dirs.iter().any(|d| low(p).starts_with(d));
+        let roots: Vec<PathBuf> = full.iter().chain(&extra).filter(|d| d.is_dir()).cloned().collect();
+        let lroots: Vec<PathBuf> = roots.iter().map(|d| low(d)).collect();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for r in &roots {
+            // each root gets its own watcher even inside another: a watch on %LOCALAPPDATA% misses changes in Temp.
+            // The duplicate events this gives for Startup collapse in `pending`.
+            sys::watch(r.clone(), true, tx.clone());
+        }
+        let bait = store::decoy_bytes();
+        let decoy_dirs = decoy_dirs();
+        let decoys = store::place_decoys(&decoy_dirs, &bait);
+        for d in &decoy_dirs {
+            if d.is_dir() && !lroots.contains(&low(d)) {
+                sys::watch(d.clone(), false, tx.clone()); // Documents: only its top level, where the decoy is
+            }
+        }
+        let full: Vec<PathBuf> = full.iter().map(|d| low(d)).collect();
+        let (downloads, startup) = (full[0].clone(), full[2].clone());
+        let skip = [low(&data_dir())]; // our own cache, quarantine and WebView2 profile
+        let (mut pending, mut alarmed, mut repair) = (store::Pending::new(), HashMap::<PathBuf, Instant>::new(), false);
+        let mut next = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let ready = store::poll(&dirs, &mut state, false);
+            let got = if pending.is_empty() && !repair { rx.recv().ok() } else { rx.recv_deadline(next).ok() };
+            if let Some(p) = got {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                if let Some(p) = decoys.iter().find(|d| low(d) == low(&p)).cloned() {
+                    // a timer stops one ransomware run from raising a toast per write
+                    let quiet = alarmed.get(&p).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+                    if self.setting("realtime") && store::decoy_changed(&p, &bait) {
+                        if !quiet {
+                            alarmed.insert(p.clone(), Instant::now());
+                            self.ransomware(&p);
+                        }
+                        repair = true;
+                    }
+                } else if !store::PARTIAL.iter().any(|x| name.ends_with(x)) && !under(&p, &skip)
+                    && (under(&p, &full) || risky(&engine::ext_of(&name))) {
+                    pending.insert(p, None);
+                }
+                if Instant::now() < next {
+                    continue;
+                }
+            }
+            next = Instant::now() + Duration::from_secs(1);
+            if repair {
+                store::place_decoys(&decoy_dirs, &bait);
+                // still held open by the culprit: try again next second
+                repair = decoys.iter().any(|d| d.parent().is_some_and(|p| p.is_dir()) && store::decoy_changed(d, &bait));
+            }
+            let ready = store::settle(&mut pending);
             if !self.setting("realtime") || ready.is_empty() {
                 continue;
             }
-            // a new program, script, archive or document gets ClamAV's body rules too: loaded for this check
-            // (~1 s) and dropped right after, so the background RAM stays low
-            let risky = ready.iter().any(|p| engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), &[]));
-            let sigs = if risky && data_dir().join("clam.yrx").exists() {
+            // a new program, script, archive or document in Downloads/Desktop/Startup gets ClamAV's body rules too:
+            // loaded for this check (~1 s) and dropped right after, so the background RAM stays low
+            let deep = ready.iter().any(|p| under(p, &full) && engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), &[]));
+            let sigs = if deep && data_dir().join("clam.yrx").exists() {
                 Arc::new(update::load_sigs(&data_dir(), true))
             } else {
                 self.sigs()
@@ -282,7 +331,7 @@ impl App {
             let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
             for p in ready {
-                let lower = p.to_string_lossy().to_lowercase();
+                let lower = low(&p);
                 let Ok((entry, mut found)) = engine::check_file(&p, &sigs, &mut scanner, None, lower.starts_with(&downloads), &ignored, 0) else { continue };
                 if lower.starts_with(&startup) && found.is_empty() && !ignored.contains(&entry.sha256) {
                     // classic persistence spot
@@ -296,6 +345,37 @@ impl App {
             }
         }
     }
+
+    /// A decoy was changed, renamed or deleted: name the program that has it open, if it still does.
+    fn ransomware(&self, decoy: &std::path::Path) {
+        let me = std::process::id();
+        let who: Vec<(u32, String)> = sys::lockers(decoy).into_iter().filter(|(pid, _)| *pid != me).collect();
+        let mut name = "Ransomware behaviour: protected decoy file was changed".to_string();
+        let path = match who.first() {
+            Some((_, exe)) => {
+                let list: Vec<String> = who.iter().map(|(pid, exe)| format!("{} (pid {pid})", exe.rsplit('\\').next().unwrap_or(exe))).collect();
+                name += &format!(" by {}", list.join(", "));
+                exe.clone() // so Quarantine acts on the program, not on our decoy
+            }
+            None => decoy.to_string_lossy().into(),
+        };
+        self.js("realtime", &[json!([["threat", name, path]])]);
+        self.send(UserEvent::Show);
+    }
+}
+
+/// Temp/AppData files worth a check. Caches are full of extensionless, .dat, .bin and .tmp files that only matter
+/// once renamed to something runnable, and the rename is reported too.
+fn risky(ext: &str) -> bool {
+    engine::wants_yara(ext, &[]) && !matches!(ext, "" | ".tmp" | ".dat" | ".bin")
+}
+
+/// Where the ransomware decoys live: Documents and Desktop (under SPINYKIT_HOME in UI tests).
+fn decoy_dirs() -> Vec<PathBuf> {
+    let docs = std::env::var_os("SPINYKIT_HOME").is_none()
+        .then(|| sys::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Documents)).flatten()
+        .unwrap_or_else(|| engine::dirs_home().join("Documents"));
+    vec![docs, engine::quick_dirs()[1].clone()]
 }
 
 fn main() -> wry::Result<()> {

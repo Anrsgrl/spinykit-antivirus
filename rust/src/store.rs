@@ -111,39 +111,73 @@ pub fn add_ignore(sha256: &str, file: &Path) -> io::Result<()> {
 
 // --- real-time watch ----------------------------------------------------------------------
 
-const WATCH_DEPTH: usize = 2; // watched folders are polled this many subfolder levels deep
-const PARTIAL: &[&str] = &[".crdownload", ".part", ".partial", ".download", ".tmp"]; // browsers still writing
+pub const PARTIAL: &[&str] = &[".crdownload", ".part", ".partial", ".download", ".tmp"]; // browsers still writing
 
-/// (size, mtime) and whether the file was already handed out.
-pub type PollState = HashMap<PathBuf, ((u64, u128), bool)>;
+/// Files reported as changed, with the (size, mtime) seen at the last pass.
+pub type Pending = HashMap<PathBuf, Option<(u64, u128)>>;
 
-/// One pass over `dirs`. Returns files that are new or changed and have stopped changing since the previous
-/// pass, so half-downloaded files are not scanned. With `baseline`, files already there are just remembered.
-pub fn poll(dirs: &[PathBuf], state: &mut PollState, baseline: bool) -> Vec<PathBuf> {
-    let (mut fresh, mut ready) = (PollState::new(), vec![]);
-    for d in dirs {
-        for e in walkdir::WalkDir::new(d).max_depth(WATCH_DEPTH + 1).into_iter().flatten() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if !e.file_type().is_file() || PARTIAL.iter().any(|p| name.ends_with(p)) {
-                continue;
-            }
-            let Ok(meta) = e.metadata() else { continue };
-            let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-            let sig = (meta.len(), mtime);
-            let p = e.into_path();
-            let entry = match state.get(&p) {
-                _ if baseline => (sig, true),
-                Some(&(old, done)) if old == sig => {
-                    if !done {
-                        ready.push(p.clone());
-                    }
-                    (sig, true)
-                }
-                _ => (sig, false), // new or still being written: wait one more pass
-            };
-            fresh.insert(p, entry);
+/// Called about once a second: hands out the files whose size and mtime did not change since the previous pass,
+/// so half-downloaded files are not scanned. Files that vanished are dropped. A new change event resets an entry to None.
+pub fn settle(pending: &mut Pending) -> Vec<PathBuf> {
+    let mut ready = vec![];
+    pending.retain(|p, last| {
+        let Ok(meta) = std::fs::metadata(p) else { return false };
+        if !meta.is_file() {
+            return false;
         }
-    }
-    *state = fresh;
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let sig = Some((meta.len(), mtime));
+        if *last == sig {
+            ready.push(p.clone());
+            return false;
+        }
+        *last = sig;
+        true
+    });
     ready
+}
+
+// --- ransomware guard: hidden decoy documents that no person or normal program has a reason to change ---
+
+pub const DECOY: &str = "!spinykit-guard.docx"; // "!" sorts first, so ransomware walking a folder hits it early
+
+/// A small but real Word document.
+pub fn decoy_bytes() -> Vec<u8> {
+    use std::io::Write;
+    let parts: [(&str, &str); 3] = [
+        ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#),
+        ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#),
+        ("word/document.xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Spinykit ransomware guard. Please do not edit, move or delete this file.</w:t></w:r></w:p></w:body></w:document>"#),
+    ];
+    let mut z = zip::ZipWriter::new(io::Cursor::new(vec![]));
+    for (name, body) in parts {
+        z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+/// Puts an intact hidden decoy in each existing folder; returns where the decoys are.
+pub fn place_decoys(dirs: &[PathBuf], bait: &[u8]) -> Vec<PathBuf> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut out = vec![];
+    for d in dirs.iter().filter(|d| d.is_dir()) {
+        let p = d.join(DECOY);
+        if decoy_changed(&p, bait) {
+            // written beside and renamed over, so the watcher never sees a half-written decoy
+            let tmp = d.join(format!("{DECOY}.tmp"));
+            let wrote = std::fs::OpenOptions::new().write(true).create(true).truncate(true).attributes(2) // hidden
+                .open(&tmp).and_then(|mut f| f.write_all(bait)).and_then(|_| std::fs::rename(&tmp, &p));
+            if wrote.is_err() {
+                let _ = std::fs::remove_file(&tmp); // still watched; the next repair tries again
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+pub fn decoy_changed(p: &Path, bait: &[u8]) -> bool {
+    std::fs::read(p).map_or(true, |b| b != bait)
 }
