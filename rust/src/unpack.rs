@@ -145,6 +145,44 @@ pub fn nrv2b_pack(data: &[u8], copies: &[(u32, u32)]) -> Vec<u8> {
     w.done()
 }
 
+/// Test helper: NRV2D (method 5) or NRV2E (8) packing of `data` as literals, then 2- or 3-byte `copies` (offset back, bytes).
+#[cfg(test)]
+pub fn nrv2de_pack(method: u8, data: &[u8], copies: &[(u32, u32)]) -> Vec<u8> {
+    // the offset code these use: v = 1; per round v = v*2 + bit, then a stop bit; no stop: v = (v-1)*2 + bit.
+    // Worked out backwards from the target value, so the encoder mirrors the decoder exactly.
+    fn ss12(w: &mut W, v: u32) {
+        let (mut rounds, mut v) = (vec![(v & 1, 1, None)], v >> 1);
+        while v > 1 {
+            let b2 = v & 1;
+            let t = (v >> 1) + 1;
+            rounds.push((t & 1, 0, Some(b2)));
+            v = t >> 1;
+        }
+        assert_eq!(v, 1);
+        for (b, stop, extra) in rounds.into_iter().rev() {
+            w.bit(b);
+            w.bit(stop);
+            if let Some(e) = extra { w.bit(e) }
+        }
+    }
+    let mut w = W::new();
+    for &c in data { w.bit(1); w.byte(c) }
+    for &(off, n) in copies {
+        assert!((2..=3).contains(&n) && off <= 0x500);
+        let len = n - 1; // decoder copies len + 1
+        let flag = if method == 8 { 1 } else { len >> 1 }; // NRV2E: flag 1 then one bit picks 1 or 2; NRV2D: len = flag*2 + bit
+        let x = ((off - 1) << 1) | (1 - flag); // decoder: flag = !(x & 1), off = (x >> 1) + 1
+        w.bit(0);
+        ss12(&mut w, (x >> 8) + 3);
+        w.byte(x as u8);
+        w.bit(if method == 8 { len - 1 } else { len & 1 });
+    }
+    w.bit(0);
+    ss12(&mut w, 0x100_0002);
+    w.byte(0xff);
+    w.done()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +206,14 @@ mod tests {
         assert!(nrv(2, &packed[..packed.len() - 1], 64).is_none()); // cut short: no panic, no result
         assert!(nrv(2, &packed, 5).is_none()); // larger than announced
         assert!(nrv(9, &packed, 64).is_none());
+    }
+
+    #[test]
+    fn nrv2d_and_nrv2e() {
+        for m in [5, 8] {
+            let packed = nrv2de_pack(m, b"hello, ", &[(7, 3), (3, 2), (1, 2)]);
+            assert_eq!(nrv(m, &packed, 64).unwrap(), b"hello, helheee", "method {m}");
+        }
     }
 
     #[test]
