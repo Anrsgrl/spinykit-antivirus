@@ -198,3 +198,25 @@ pub fn place_decoys(dirs: &[PathBuf], bait: &[u8]) -> Vec<PathBuf> {
 pub fn decoy_changed(p: &Path, bait: &[u8]) -> bool {
     std::fs::read(p).map_or(true, |b| b != bait)
 }
+
+/// Notifications page: background findings and scan summaries, newest last, at most `cap` kept.
+/// Each new item [kind, name, path] gets an id and a time.
+pub fn add_notes(path: &Path, items: &[Value], cap: usize) -> io::Result<()> {
+    let mut notes = read_json(path).as_array().cloned().unwrap_or_default();
+    let t = now();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // unique within one millisecond
+    for it in items {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        notes.push(json!({"id": format!("{}-{n}", (t * 1000.0) as u64), "time": t, "kind": it[0], "name": it[1], "path": it[2]}));
+    }
+    let extra = notes.len().saturating_sub(cap);
+    notes.drain(..extra);
+    write_json(path, &json!(notes))
+}
+
+/// Removes the notes with these ids (all of them when `ids` is None).
+pub fn remove_notes(path: &Path, ids: Option<&[Value]>) -> io::Result<()> {
+    let notes = read_json(path).as_array().cloned().unwrap_or_default();
+    let keep: Vec<Value> = notes.into_iter().filter(|n| ids.is_some_and(|ids| !ids.contains(&n["id"]))).collect();
+    write_json(path, &json!(keep))
+}
