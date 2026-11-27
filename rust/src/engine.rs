@@ -373,12 +373,13 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
     if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
         hits.extend(crate::script::check(data));
     }
+    hits.extend(crate::docs::check(data));
     hits
 }
 
 /// PUA (adware, tools) and weaker script patterns are "suspicious"; everything else is a threat.
 fn clam_kind(name: &str) -> &'static str {
-    if name.contains("PUA.") || name.starts_with("Suspicious script") { "suspicious" } else { "threat" }
+    if name.contains("PUA.") || name.starts_with("Suspicious script") || name.starts_with("Suspicious document") { "suspicious" } else { "threat" }
 }
 
 /// Hash list, ClamAV and YARA for one archive member held in memory.
@@ -406,8 +407,15 @@ fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, sc
     let mut found = vec![];
     let Ok(mut z) = zip::ZipArchive::new(src) else { return found };
     if OFFICE_X.contains(&ext) {
-        if z.file_names().flatten().any(|n| n.to_lowercase().ends_with("vbaproject.bin")) {
-            found.push(finding("suspicious", "Office file with macros", shown_base));
+        let vba = z.file_names().flatten().find(|n| n.to_lowercase().ends_with("vbaproject.bin")).map(String::from);
+        if let Some(n) = vba {
+            let mut bin = vec![];
+            let _ = z.by_name(&n).map(|m| m.take(MAX_BYTES).read_to_end(&mut bin));
+            if crate::docs::vba_autorun(&bin) {
+                found.push(finding("threat", crate::docs::AUTORUN_MACRO, shown_base));
+            } else {
+                found.push(finding("suspicious", "Office file with macros", shown_base));
+            }
         }
         return found;
     }
@@ -586,7 +594,9 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     if let (Some(clam), false) = (&sigs.clam, trusted) {
         found.extend(clam.lookup(&entry.sha256, &entry.md5).into_iter().map(|n| finding(clam_kind(&n), format!("ClamAV: {n}"), &shown)));
     }
-    for h in entry.hits.iter().filter(|h| !h.starts_with('~')) {
+    // Office ships macro add-ins (EXPTOOWS.XLA, SOLVSAMP.XLS) in Program Files: macros alone there are no news
+    let admin_macros = |h: &String| list_kind == "suspicious" && h == crate::docs::MACROS;
+    for h in entry.hits.iter().filter(|h| !h.starts_with('~') && !admin_macros(h)) {
         if !(trusted && h.starts_with("ClamAV")) {
             // admin-installed scripts (e.g. Node.js's installer fetching Chocolatey) are only flagged as suspicious
             // and so are ClamAV content rules there: generic ones match localized installer stubs (WinRAR's Turkish SFX)

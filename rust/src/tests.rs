@@ -90,6 +90,27 @@ fn office_macros() {
 }
 
 #[test]
+fn document_exploits() {
+    let d = tmp();
+    std::fs::write(d.join("invoice.pdf"), b"%PDF-1.7\n<</OpenAction<</S/JavaScript/JS(app.alert(1))>>>>").unwrap();
+    std::fs::write(d.join("cv.rtf"), b"{\\rtf1{\\object{\\*\\objclass Equation.3}{\\*\\objdata 0105}}}").unwrap();
+    std::fs::write(d.join("plain.pdf"), b"%PDF-1.4\n<</Type/Catalog/OpenAction[3 0 R/Fit]>>").unwrap();
+    // vbaProject.bin: an OLE2 file with the module source as one all-literal MS-OVBA chunk
+    let src = b"Attribute VB_Name = \"M\"\r\nSub AutoOpen()\r\nShell \"calc\"\r\nEnd Sub";
+    let mut body = vec![];
+    src.chunks(8).for_each(|c| { body.push(0); body.extend_from_slice(c) });
+    let mut bin = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x01".to_vec();
+    bin.extend(((body.len() - 1) as u16 | 0xb000).to_le_bytes());
+    bin.extend(body);
+    std::fs::write(d.join("order.docm"), zip_bytes(&[("word/vbaProject.bin", &bin)])).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("threat", "Document: Auto-run macro runs commands", "order.docm"),
+        t("threat", "Document: PDF runs JavaScript on open", "invoice.pdf"),
+        t("threat", "Document: RTF Equation Editor exploit (CVE-2017-11882 family)", "cv.rtf"),
+    ]);
+}
+
+#[test]
 fn yara_rule_and_prefilter() {
     let d = tmp();
     std::fs::write(d.join("x.ps1"), b"xx SPINY_MARKER xx").unwrap(); // script: YARA runs
