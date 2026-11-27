@@ -1076,6 +1076,27 @@ pub fn autostart_findings(files: &[PathBuf], ignored: &HashSet<String>) -> Vec<F
         .collect()
 }
 
+/// Findings for persistence entries: the registration's own red flags, the script rules on its command line, and
+/// the unsigned-program-in-a-user-folder rule on the files it names. Shown on the file when there is one.
+pub fn persistence_findings(entries: &[sys::Persist], ignored: &HashSet<String>) -> Vec<Finding> {
+    let mut out = vec![];
+    for e in entries {
+        let files = sys::files_in_command(&e.command);
+        let shown = files.first().map_or(e.source.clone(), |f| f.to_string_lossy().into());
+        if let Some((kind, why)) = e.alarm {
+            out.push(finding(kind, format!("{why}: {} ({})", e.command, e.source), &shown));
+        }
+        for h in crate::script::check(e.command.as_bytes()) {
+            out.push(finding(clam_kind(&h), format!("{h} ({})", e.source), &shown));
+        }
+        for mut f in autostart_findings(&files, ignored) {
+            f.name = format!("{} ({})", f.name, e.source);
+            out.push(f);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod behaviour_tests {
     fn names(data: &[u8]) -> Vec<String> {
