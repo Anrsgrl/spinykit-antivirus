@@ -950,3 +950,41 @@ fn free_ram_is_measured() {
     let mb = sys::free_ram_mb();
     assert!(mb > 0 && mb < 1 << 24, "{mb}");
 }
+
+#[test]
+fn usb_drive_root() {
+    let root = tmp();
+    std::fs::create_dir(root.join("Photos")).unwrap();
+    let hide = sys::wide(root.join("Photos"));
+    assert!(unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(hide.as_ptr(), 2) } != 0);
+    let lnk: Vec<u8> = r"C:\Windows\System32\cmd.exe /c start wscript ..\x.vbs & explorer Photos".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    std::fs::write(root.join("Photos.lnk"), &lnk).unwrap();
+    std::fs::write(root.join("Readme.lnk"), &lnk).unwrap();
+    std::fs::write(root.join("autorun.inf"), "[autorun]\r\nopen=setup.exe\r\nicon=setup.exe,0\r\n").unwrap();
+    std::fs::create_dir(root.join("Docs")).unwrap();
+    std::fs::write(root.join("Docs/notes.txt"), "hello").unwrap();
+    std::fs::write(root.join("Docs/bad.exe"), BAD).unwrap();
+    let mut got: Vec<(String, String)> = engine::drive_findings(&root).into_iter()
+        .map(|f| (f.name, f.path.rsplit('\\').next().unwrap().to_string())).collect();
+    got.sort();
+    assert_eq!(got, [
+        ("Shortcut on the drive runs a script host".into(), "Readme.lnk".into()),
+        ("USB worm: shortcut stands in for a hidden folder".into(), "Photos.lnk".into()),
+        ("autorun.inf starts a program: setup.exe".into(), "autorun.inf".into()),
+    ]);
+    // the normal checks only see programs, scripts, shortcuts and documents
+    let mut files: Vec<String> = engine::drive_files(&root).map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
+    files.sort();
+    assert_eq!(files, ["Photos.lnk", "Readme.lnk", "bad.exe"]);
+    let mut mask = 0;
+    assert!(!sys::new_drives(&mut mask).is_empty()); // C: at least
+    assert!(sys::new_drives(&mut mask).is_empty()); // nothing new since
+}
+
+#[test]
+fn only_fixed_disks_are_memory_mapped() {
+    let windows = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("notepad.exe");
+    assert!(!sys::can_vanish(&windows));
+    assert!(sys::can_vanish(Path::new(r"\\server\share\x.exe")));
+    assert!(sys::can_vanish(Path::new(r"\\?\UNC\server\share\x.exe")));
+}

@@ -285,6 +285,31 @@ pub fn fixed_drives() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Drives that appeared since the last call (USB sticks, SD cards, and external disks, which report as fixed).
+/// `mask` holds the drive letters seen so far; one GetLogicalDrives call when nothing changed.
+pub fn new_drives(mask: &mut u32) -> Vec<PathBuf> {
+    let now = unsafe { GetLogicalDrives() };
+    let added = now & !*mask;
+    *mask = now;
+    (0..26u8)
+        .filter(|i| added & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|d| matches!(unsafe { GetDriveTypeW(wide(d).as_ptr()) }, 2 | 3))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// True for files on drives that can disappear mid-read: removable, network (also UNC paths) and optical.
+pub fn can_vanish(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if s.starts_with(r"\\") || s.to_lowercase().starts_with(r"unc\") {
+        return true;
+    }
+    let root = s.get(..2).filter(|r| r.ends_with(':')).map(|r| format!(r"{r}\"));
+    root.is_some_and(|r| matches!(unsafe { GetDriveTypeW(wide(r).as_ptr()) }, 2 | 4 | 5))
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start with Windows (current user only, HKCU Run key) so real-time watching keeps going after a reboot.

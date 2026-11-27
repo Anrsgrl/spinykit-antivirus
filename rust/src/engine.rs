@@ -746,6 +746,33 @@ fn in_protected_dir(path: &str) -> bool {
         .any(|d| l.starts_with(&(d.to_lowercase() + "\\")))
 }
 
+/// A file's bytes: mapped on fixed disks, copied from USB, network and optical drives, where an unplug under a
+/// mapping raises EXCEPTION_IN_PAGE_ERROR and kills the app instead of failing a read.
+enum View {
+    Map(memmap2::Mmap),
+    Copy(Vec<u8>),
+}
+
+impl std::ops::Deref for View {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            View::Map(m) => m,
+            View::Copy(v) => v,
+        }
+    }
+}
+
+fn view(f: &File, copy: bool) -> io::Result<View> {
+    if copy {
+        let mut v = vec![];
+        f.take(MAX_BYTES).read_to_end(&mut v)?;
+        Ok(View::Copy(v))
+    } else {
+        Ok(View::Map(unsafe { memmap2::Mmap::map(f)? }))
+    }
+}
+
 /// Returns the cache entry and the findings for one file. Reads each file once.
 /// Files whose SHA-256 is on the ignore list never produce findings.
 pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Option<Entry>,
@@ -763,7 +790,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
         let mut f = File::open(path)?;
         // mapped, not copied: pages stay in the OS file cache instead of 8 threads' private memory.
         // Windows refuses to truncate a file while it is mapped, so the view can't vanish under us.
-        let map = if meta.len() > 0 && meta.len() <= MAX_BYTES { Some(unsafe { memmap2::Mmap::map(&f)? }) } else { None };
+        let map = if meta.len() > 0 && meta.len() <= MAX_BYTES { Some(view(&f, sys::can_vanish(path))?) } else { None };
         let data: &[u8] = map.as_deref().unwrap_or(&[]);
         if meta.len() <= MAX_BYTES {
             a.update(data);
@@ -829,7 +856,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
         } else if PACKED_EXT.contains(&ext.as_str()) {
             found.extend(scan_packed(path, &shown, sigs, scanner, depth));
         } else if ext == ".exe" && entry.size <= MAX_BYTES {
-            if let Ok(map) = File::open(path).and_then(|f| unsafe { memmap2::Mmap::map(&f) }) {
+            if let Ok(map) = File::open(path).and_then(|f| view(&f, sys::can_vanish(path))) {
                 found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
             }
         }
@@ -1175,6 +1202,43 @@ pub fn autostart_findings(files: &[PathBuf], ignored: &HashSet<String>) -> Vec<F
 
 /// Findings for persistence entries: the registration's own red flags, the script rules on its command line, and
 /// the unsigned-program-in-a-user-folder rule on the files it names. Shown on the file when there is one.
+/// Files on a newly plugged drive worth the normal checks: programs, scripts, shortcuts, archives and documents,
+/// at most 6 folders deep, so a big external disk costs seconds, not an hour.
+pub fn drive_files(root: &Path) -> impl Iterator<Item = PathBuf> + Send {
+    walkdir::WalkDir::new(root).max_depth(6).into_iter().flatten()
+        .filter(|e| e.file_type().is_file() && wants_yara(&ext_of(&e.file_name().to_string_lossy()), &[]))
+        .map(|e| e.into_path())
+}
+
+/// The classic USB worm tricks at a drive's root: autorun.inf starting a program, and the user's folders hidden
+/// and replaced by same-named shortcuts that run the worm and then open the real folder.
+pub fn drive_findings(root: &Path) -> Vec<Finding> {
+    use std::os::windows::fs::MetadataExt;
+    let mut out = vec![];
+    let hidden = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.file_attributes() & 2 != 0);
+    let Ok(entries) = std::fs::read_dir(root) else { return out };
+    for e in entries.flatten() {
+        let (p, name) = (e.path(), e.file_name().to_string_lossy().to_lowercase());
+        if name == "autorun.inf" {
+            let text = std::fs::read(&p).map(|b| String::from_utf8_lossy(&b).to_lowercase()).unwrap_or_default();
+            for l in text.lines().map(str::trim) {
+                if let Some((_, cmd)) = l.split_once('=').filter(|(k, _)| k.trim() == "open" || k.trim() == "shellexecute" || k.trim().ends_with("\\command")) {
+                    out.push(finding("suspicious", format!("autorun.inf starts a program: {}", cmd.trim()), p.to_string_lossy()));
+                }
+            }
+        } else if let Some(stem) = name.strip_suffix(".lnk") {
+            let folder = root.join(&name[..stem.len()]);
+            let text: String = std::fs::read(&p).unwrap_or_default().iter().filter(|&&b| b != 0).map(|&b| (b as char).to_ascii_lowercase()).collect();
+            if folder.is_dir() && hidden(&folder) {
+                out.push(finding("threat", "USB worm: shortcut stands in for a hidden folder", p.to_string_lossy()));
+            } else if ["cmd.exe", "wscript", "cscript", "powershell", "mshta", "rundll32"].iter().any(|h| text.contains(h)) {
+                out.push(finding("suspicious", "Shortcut on the drive runs a script host", p.to_string_lossy()));
+            }
+        }
+    }
+    out
+}
+
 pub fn persistence_findings(entries: &[sys::Persist], ignored: &HashSet<String>) -> Vec<Finding> {
     let mut out = vec![];
     for e in entries {
@@ -1198,6 +1262,15 @@ pub fn persistence_findings(entries: &[sys::Persist], ignored: &HashSet<String>)
 mod behaviour_tests {
     fn names(data: &[u8]) -> Vec<String> {
         yara_x::Scanner::new(super::behaviour_rules()).scan(data).unwrap().matching_rules().map(|m| super::shown_name(&m)).collect()
+    }
+
+    #[test]
+    fn copied_and_mapped_views_match() {
+        let p = std::env::current_exe().unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let (copy, map) = (super::view(&f, true).unwrap(), super::view(&f, false).unwrap());
+        assert!(matches!(copy, super::View::Copy(_)) && matches!(map, super::View::Map(_)));
+        assert_eq!(&*copy, &*map);
     }
 
     #[test]
