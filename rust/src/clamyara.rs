@@ -1,6 +1,6 @@
 //! Turns ClamAV body (.ndb) and logical (.ldb) signatures into YARA-X rules, so the same single YARA pass also
 //! runs ClamAV's content signatures. Only what maps exactly is converted; anything else (PCRE, byte compares,
-//! normalized HTML/text targets, section offsets, case-insensitive/wide hex) is skipped, never approximated.
+//! normalized HTML/text targets, version info, nocase/wide hex with wildcards) is skipped, never approximated.
 //! Each rule carries the ClamAV name in `meta: clam`, so findings show as "ClamAV: <name>".
 
 /// ClamAV hex body → YARA hex string body, or None if it uses something YARA hex can't express.
@@ -57,6 +57,23 @@ pub fn hex_to_yara(sig: &str, min_bytes: usize) -> Option<String> {
     (bytes >= min_bytes && !out.starts_with('[') && !out.trim_end().ends_with(']')).then(|| out.trim_end().to_string())
 }
 
+/// Fixed hex bytes with ClamAV modifiers (i nocase, w wide, a ascii too, f fullword) → YARA text string.
+fn text_string(hex: &str, mods: &str, min: usize) -> Option<String> {
+    if hex.len() < min * 2 || hex.len() % 2 != 0 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None }
+    let body: String = hex.as_bytes().chunks(2).map(|p| format!("\\x{}",std::str::from_utf8(p).unwrap())).collect();
+    let mut out = format!("\"{body}\"");
+    for m in mods.chars() {
+        out.push_str(match m {
+            'i' => " nocase",
+            'w' => " wide",
+            'a' => if mods.contains('w') { " ascii" } else { "" },
+            'f' => " fullword",
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
 /// File-type check for a ClamAV target number, or None for targets we skip.
 fn target_cond(t: &str) -> Option<&'static str> {
     Some(match t {
@@ -77,12 +94,22 @@ fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Offset prefix of a subsignature ("n:", "n,m:", "EP+n:", "EOF-n:") → YARA position test for `$s`.
+/// Offset prefix of a subsignature ("n:", "n,m:", "EP+n:", "EOF-n:", "Sx+n:", "SL+n:", "SEx:") → YARA position test for `$s`.
 fn offset_cond(off: &str, s: &str) -> Option<String> {
     if off == "*" { return Some(format!("${s}")) }
     let (base, shift) = off.split_once(',').map_or((off, None), |(a, b)| (a, Some(b)));
     let shift: u64 = match shift { Some(x) => x.parse().ok()?, None => 0 };
-    let at = if let Some(n) = base.strip_prefix("EOF-") {
+    let sec = |x: &str| if x == "L" { "pe.sections[pe.number_of_sections - 1]".to_string() } else { format!("pe.sections[{}]", x.parse::<u64>().unwrap_or(u64::MAX)) };
+    if let Some(x) = base.strip_prefix("SE") {
+        // anywhere inside that section's raw data
+        if shift != 0 || x.parse::<u64>().is_err() { return None }
+        let sx = sec(x);
+        return Some(format!("${s} in ({sx}.raw_data_offset..{sx}.raw_data_offset + {sx}.raw_data_size)"));
+    }
+    let at = if let Some((x, n)) = base.strip_prefix('S').and_then(|r| r.split_once('+')) {
+        if x != "L" && x.parse::<u64>().is_err() { return None }
+        format!("{}.raw_data_offset + {}", sec(x), n.parse::<u64>().ok()?)
+    } else if let Some(n) = base.strip_prefix("EOF-") {
         format!("filesize - {}", n.parse::<u64>().ok()?)
     } else if let Some(n) = base.strip_prefix("EP+") {
         format!("pe.entry_point + {}", n.parse::<u64>().ok()?)
@@ -181,10 +208,15 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     let mut strings = String::new();
     let mut positions = vec![];
     for (k, sub) in subs.iter().enumerate() {
-        if sub.contains("::") || sub.contains('/') { return None } // modifiers (nocase/wide) or PCRE
-        let (off, hex) = match sub.rsplit_once(':') { Some((o, h)) => (o, h), None => ("*", *sub) };
-        let y = hex_to_yara(hex, if off == "*" { 4 } else { 2 })?;
-        strings.push_str(&format!("$s{k} = {{ {y} }} "));
+        if sub.contains('/') { return None } // PCRE
+        let (sub, mods) = sub.split_once("::").unwrap_or((sub, ""));
+        let (off, hex) = match sub.rsplit_once(':') { Some((o, h)) => (o, h), None => ("*", sub) };
+        let min = if off == "*" { 3 } else { 2 }; // other subsigs and the logic narrow it down further
+        if mods.is_empty() {
+            strings.push_str(&format!("$s{k} = {{ {} }} ", hex_to_yara(hex, min)?));
+        } else {
+            strings.push_str(&format!("$s{k} = {} ", text_string(hex, mods, min)?));
+        }
         let pos = offset_cond(off, &format!("s{k}"))?;
         if pos != format!("$s{k}") { positions.push(pos) }
     }
@@ -201,7 +233,7 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
 /// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
 pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usize)> {
     use std::io::{Read, Seek};
-    let (mut src, mut ok, mut total) = (String::from("import \"pe\"\n"), 0, 0);
+    let (mut rules, mut ignored, mut total) = (vec![], std::collections::HashSet::new(), 0);
     for cvd in ["main.cvd", "daily.cvd"] {
         let mut f = std::fs::File::open(cvd_dir.join(cvd))?;
         f.seek(std::io::SeekFrom::Start(512))?;
@@ -209,20 +241,26 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
         for entry in tar.entries()? {
             let mut entry = entry?;
             let kind = entry.path()?.to_string_lossy().rsplit('.').next().unwrap_or("").to_string();
-            if kind != "ndb" && kind != "ldb" { continue }
+            if !["ndb", "ldb", "ign2"].contains(&kind.as_str()) { continue }
             let mut raw = vec![];
             entry.read_to_end(&mut raw)?;
+            if kind == "ign2" {
+                // signatures ClamAV has switched off (false positives)
+                ignored.extend(String::from_utf8_lossy(&raw).lines().map(|l| l.trim().to_string()));
+                continue;
+            }
             for line in String::from_utf8_lossy(&raw).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
                 total += 1;
                 let rule = if kind == "ndb" { ndb_rule(line.trim(), total) } else { ldb_rule(line.trim(), total) };
                 if let Some(r) = rule {
-                    src.push_str(&r);
-                    ok += 1;
+                    rules.push((line.split([':', ';']).next().unwrap_or("").to_string(), r));
                 }
             }
         }
     }
-    Ok((src, ok, total))
+    rules.retain(|(name, _)| !ignored.contains(name));
+    let ok = rules.len();
+    Ok((rules.into_iter().fold(String::from("import \"pe\"\n"), |s, (_, r)| s + &r), ok, total))
 }
 
 #[cfg(test)]
@@ -258,6 +296,8 @@ mod tests {
             &ndb_rule("Test.Pe-1:1:*:5350494e595f5045", 2).unwrap(),
             &ldb_rule("Test.Ldb-1;Engine:51-255,Target:0;(0&1);414243444546;0:4d5a", 3).unwrap(),
             &ldb_rule("Test.Count-1;Engine:51-255,Target:0;0>1;58595a5758", 4).unwrap(),
+            &ldb_rule("Test.Mods-1;Engine:51-255,Target:0;0&1=0;6576696c5f7374::iwa;6e6f706521::f", 5).unwrap(),
+            &ndb_rule("Test.Sect-1:1:S0+2:41424344", 6).unwrap(),
         ].join("\n");
         let rules = yara_x::compile(src.as_str()).unwrap();
         let mut s = yara_x::Scanner::new(&rules);
@@ -270,5 +310,88 @@ mod tests {
         assert!(names(&mut s, b"x MZ ABCDEF").is_empty()); // MZ not at offset 0
         assert!(names(&mut s, b"XYZWX").is_empty());
         assert_eq!(names(&mut s, b"XYZWX XYZWX").len(), 1);
+        let wide: Vec<u8> = "xx EVIL_ST".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        assert_eq!(names(&mut s, &wide).len(), 1); // nocase + wide
+        assert_eq!(names(&mut s, b"Evil_St").len(), 1); // nocase + ascii
+        assert!(names(&mut s, b"evil_st nope!").is_empty()); // "nope!" must not be there (1=0)
+        assert!(names(&mut s, b"MZ ABCD").is_empty()); // not a parsed PE: no sections
+        assert!(text_string("41??42", "i", 2).is_none()); // wildcards need hex strings
+        assert_eq!(offset_cond("SL+4", "a").unwrap(), "$a at pe.sections[pe.number_of_sections - 1].raw_data_offset + 4");
+        assert!(offset_cond("SE1", "a").unwrap().contains("raw_data_size"));
+        assert!(offset_cond("VI", "a").is_none());
+    }
+}
+
+#[cfg(test)]
+mod debug {
+    /// Prints samples of signatures that don't convert. Run by hand: cargo test --release clam_failures -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn clam_failures() {
+        use std::io::{Read, Seek};
+        let dir = crate::store::data_dir().join("clamav");
+        let (mut n_ndb, mut n_ldb) = (0, 0);
+        for cvd in ["main.cvd", "daily.cvd"] {
+            let mut f = std::fs::File::open(dir.join(cvd)).unwrap();
+            f.seek(std::io::SeekFrom::Start(512)).unwrap();
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+            for e in tar.entries().unwrap() {
+                let mut e = e.unwrap();
+                let kind = e.path().unwrap().to_string_lossy().rsplit('.').next().unwrap().to_string();
+                let mut raw = vec![];
+                e.read_to_end(&mut raw).unwrap();
+                for (i, line) in String::from_utf8_lossy(&raw).lines().enumerate() {
+                    let ok = match kind.as_str() {
+                        "ndb" => super::ndb_rule(line, 0).is_some(),
+                        "ldb" => line.contains("::") || line.contains("Container") || super::ldb_rule(line, 0).is_some(),
+                        _ => true,
+                    };
+                    let skip = (kind == "ndb" && (line.split(':').nth(2).is_some_and(|o| o.starts_with('S'))
+                        || matches!(line.split(':').nth(1), Some("3" | "4" | "7"))))
+                        || ["Target:3", "Target:4", "Target:7"].iter().any(|t| line.contains(t));
+                    if !ok && !skip && i % 97 == 0 {
+                        if kind == "ndb" && n_ndb < 15 { n_ndb += 1; println!("NDB {}", &line[..line.len().min(220)]) }
+                        if kind == "ldb" && n_ldb < 15 { n_ldb += 1; println!("LDB {}", &line[..line.len().min(300)]) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod count {
+    /// How many ClamAV signatures convert, and how fast each group of them scans SPINY_BENCH (default Git's folder).
+    /// Run by hand: cargo test --release clam_count -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn clam_count() {
+        let t = std::time::Instant::now();
+        let (src, ok, total) = super::convert(&crate::store::data_dir().join("clamav")).unwrap();
+        println!("converted {ok}/{total} in {:?}", t.elapsed());
+        let dir = std::env::var("SPINY_BENCH").unwrap_or_else(|_| r"C:\Program Files\Git".into());
+        let files: Vec<Vec<u8>> = walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file())
+            .filter_map(|e| std::fs::read(e.path()).ok()).filter(|d| d.len() < 32 << 20).take(800).collect();
+        let lines: Vec<&str> = src.lines().skip(1).collect();
+        // shortest text string (in bytes) of a rule
+        fn shortest(l: &str) -> usize {
+            l.split(" = \"\\x").skip(1).map(|t| 1 + t.split('"').next().unwrap().matches("\\x").count()).min().unwrap_or(99)
+        }
+        let groups: [(&str, fn(&str) -> bool); 4] = [
+            ("wide, shortest < 6 bytes", |l| l.contains(" wide") && shortest(l) < 6),
+            ("wide, shortest 6-9 bytes", |l| l.contains(" wide") && (6..10).contains(&shortest(l))),
+            ("wide, shortest >= 10 bytes", |l| l.contains(" wide") && shortest(l) >= 10),
+            ("all", |_| true),
+        ];
+        for (name, keep) in groups {
+            let part: String = lines.iter().filter(|l| keep(l)).map(|l| format!("{l}
+")).collect();
+            let (rules, _) = crate::update::compile_rules(&format!("import \"pe\"
+{part}"));
+            let mut sc = yara_x::Scanner::new(&rules);
+            let t = std::time::Instant::now();
+            let hits: usize = files.iter().map(|d| sc.scan(d).map_or(0, |r| r.matching_rules().len())).sum();
+            println!("{name}: {} rules, {} files in {:?}, {hits} hits", rules.iter().len(), files.len(), t.elapsed());
+        }
     }
 }

@@ -579,7 +579,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
         return Ok((entry, vec![]));
     }
     // The community hash list has a few false positives (unsigned open-source tools). A file in an admin-only
-    // folder that only this list flags is shown as suspicious; ClamAV/YARA hits still count as threats.
+    // folder that only this list flags is shown as suspicious; ClamAV hash and YARA hits still count as threats.
     let list_kind = if depth == 0 && in_protected_dir(&shown) { "suspicious" } else { "threat" };
     let mut found: Vec<Finding> = sigs.known.get(&entry.sha256).map(|n| finding(list_kind, n, &shown)).into_iter().collect();
     let trusted = sigs.clam.as_ref().is_some_and(|c| c.trusted(&entry.sha256, &entry.md5));
@@ -589,7 +589,9 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     for h in entry.hits.iter().filter(|h| !h.starts_with('~')) {
         if !(trusted && h.starts_with("ClamAV")) {
             // admin-installed scripts (e.g. Node.js's installer fetching Chocolatey) are only flagged as suspicious
-            let kind = if h.starts_with("Script:") && list_kind == "suspicious" { "suspicious" } else { clam_kind(h) };
+            // and so are ClamAV content rules there: generic ones match localized installer stubs (WinRAR's Turkish SFX)
+            let soft = h.starts_with("Script:") || h.starts_with("ClamAV:");
+            let kind = if soft && list_kind == "suspicious" { "suspicious" } else { clam_kind(h) };
             found.push(finding(kind, h, &shown));
         }
     }
