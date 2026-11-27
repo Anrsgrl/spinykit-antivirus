@@ -991,42 +991,75 @@ pub fn dirs_home() -> PathBuf {
     std::env::var_os("SPINYKIT_HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
 }
 
-/// YARA over the memory of running programs that are not signed: catches packed or fileless code that looks
-/// clean on disk. Signed programs and Windows' own (catalog-signed) folders are skipped: fewer false alarms.
-pub fn scan_memory(programs: &BTreeMap<PathBuf, Vec<u32>>, rules: &yara_x::Rules, stop: &AtomicBool) -> Vec<Finding> {
+/// Signed programs with a JIT compiler or sandbox: their writable/executable and private executable memory is normal.
+const JIT: &[&str] = &["chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "brave.exe", "opera.exe",
+                       "java.exe", "javaw.exe", "node.exe", "dotnet.exe", "powershell.exe", "pwsh.exe"];
+
+/// Memory of running programs. Every process: executable memory that no file backs (or that is writable and
+/// executable) gets YARA and ClamAV rules, and a whole program (PE header) there means code was injected
+/// (reflective DLL, process hollowing). Loaded modules whose headers differ from their file, and programs whose
+/// file was deleted while running, are suspicious. Unsigned programs outside Windows' folders: all memory gets YARA.
+pub fn scan_memory(programs: &BTreeMap<PathBuf, Vec<u32>>, sigs: &Sigs, stop: &AtomicBool) -> Vec<Finding> {
     let root = |v: &str, d: &str| PathBuf::from(std::env::var(v).unwrap_or_else(|_| d.into()));
     let system = [root("SystemRoot", r"C:\Windows"), root("ProgramFiles", r"C:\Program Files").join("WindowsApps")];
     let system: Vec<String> = system.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
-    let targets: Vec<(&PathBuf, u32)> = programs.iter()
-        .filter(|(p, _)| { let l = p.to_string_lossy().to_lowercase(); !system.iter().any(|s| l.starts_with(s.as_str())) })
-        .filter(|(p, _)| !sys::is_signed(p))
-        .flat_map(|(p, pids)| pids.iter().map(move |&pid| (p, pid)))
-        .collect();
+    let mut found = vec![];
+    let mut targets = vec![];
+    // our own memory (and another copy of us) holds every rule's strings
+    // shortcut: matched by file name; compare the signer once the app is code-signed (NEEDS.md #1)
+    let me = std::env::current_exe().unwrap_or_default().file_name().map(|n| n.to_ascii_lowercase());
+    for (p, pids) in programs.iter().filter(|(p, _)| p.file_name().map(|n| n.to_ascii_lowercase()) != me) {
+        let shown = p.to_string_lossy();
+        if !p.exists() {
+            found.push(finding("suspicious", "Program file deleted while running", shown.clone()));
+        }
+        let l = shown.to_lowercase();
+        let signed = system.iter().any(|s| l.starts_with(s.as_str())) || sys::is_signed(p);
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let jit = signed && JIT.contains(&name.as_str());
+        targets.extend(pids.iter().map(|&pid| (p, pid, signed, jit)));
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let found = std::sync::Mutex::new(Vec::new());
+    let found = std::sync::Mutex::new(found);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                let mut scanner = yara_scanner(rules);
-                scanner.set_timeout(Duration::from_secs(5));
+                let mut core = sigs.rules.as_ref().map(yara_scanner);
+                let mut deep = sigs.deep.as_ref().map(yara_scanner);
                 loop {
                     let i = next.fetch_add(1, Relaxed);
-                    let Some(&(path, pid)) = targets.get(i) else { break };
-                    let (start, mut names) = (Instant::now(), HashSet::new());
-                    sys::read_memory(pid, 512 << 20, |region| {
-                        if let Ok(r) = scanner.scan(region) {
-                            names.extend(r.matching_rules().map(|m| shown_name(&m)));
+                    let Some(&(path, pid, signed, jit)) = targets.get(i) else { break };
+                    let (start, mut names, mut injected) = (Instant::now(), HashSet::new(), false);
+                    // signed programs: only the suspicious regions, so all ~200 processes take seconds, not minutes
+                    let budget = if signed { 64 << 20 } else { 512 << 20 };
+                    sys::read_memory(pid, budget, signed, |region, suspicious| {
+                        for s in core.iter_mut().chain(deep.iter_mut().filter(|_| suspicious)) {
+                            if let Ok(r) = s.scan(region) {
+                                names.extend(r.matching_rules().map(|m| shown_name(&m)));
+                            }
                         }
+                        injected |= suspicious && !jit && !pe_sections(region).is_empty();
                         !stop.load(Relaxed) && start.elapsed() < Duration::from_secs(15)
                     });
-                    let mut f = found.lock().unwrap();
-                    f.extend(names.into_iter().map(|n| finding("threat", format!("Memory {n}"), path.to_string_lossy())));
+                    let shown = path.to_string_lossy();
+                    let mut out: Vec<Finding> = names.into_iter().map(|n| finding("threat", format!("Memory {n}"), shown.clone())).collect();
+                    if injected {
+                        out.push(finding("suspicious", format!("Injected code in memory (pid {pid})"), shown.clone()));
+                    }
+                    out.extend(sys::tampered_modules(pid).iter().map(|m| {
+                        finding("suspicious", format!("Module changed in memory: {} (pid {pid})", m.display()), shown.clone())
+                    }));
+                    found.lock().unwrap().extend(out);
                 }
             });
         }
     });
-    found.into_inner().unwrap()
+    let mut found = found.into_inner().unwrap();
+    let mut seen = HashSet::new();
+    found.retain(|f| seen.insert((f.kind, f.name.clone(), f.path.clone()))); // one program, several processes
+    found
 }
+
 
 
 /// Autostart entries that run an unsigned program from a folder any program can write to (user profile,

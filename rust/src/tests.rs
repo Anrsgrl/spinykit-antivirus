@@ -371,11 +371,60 @@ fn memory_scan_finds_marker_in_running_process() {
         .args(["-NoProfile", "-Command", "$x = 'SPINY' + '_MEM_' + ('MARKER' * 2); Start-Sleep 30"])
         .spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let rules = yara_x::compile(r#"rule Mem_Test { strings: $a = "SPINY_MEM_MARKERMARKER" wide ascii condition: $a }"#).unwrap();
+    let rules = r#"rule Mem_Test { strings: $a = "SPINY_MEM_MARKERMARKER" wide ascii condition: $a }"#;
+    // a path that doesn't exist: treated as an unsigned program (all memory read) whose file was deleted
     let progs = BTreeMap::from([(PathBuf::from("C:/fake/unsigned.exe"), vec![child.id()])]);
-    let hits = engine::scan_memory(&progs, &rules, &AtomicBool::new(false));
+    let hits = engine::scan_memory(&progs, &sigs(Some(rules)), &AtomicBool::new(false));
     let _ = child.kill();
-    assert_eq!(hits.iter().map(|f| (f.kind, f.name.as_str())).collect::<Vec<_>>(), [("threat", "Memory YARA: Mem_Test")]);
+    assert_eq!(hits.iter().map(|f| (f.kind, f.name.as_str())).collect::<Vec<_>>(),
+               [("suspicious", "Program file deleted while running"), ("threat", "Memory YARA: Mem_Test")]);
+}
+
+#[test]
+fn injected_code_and_patched_module_in_another_process() {
+    use windows_sys::Win32::System::{Diagnostics::Debug::WriteProcessMemory, Memory::*, ProcessStatus::K32EnumProcessModulesEx, Threading::*};
+    let ping = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+    let spawn = || std::process::Command::new(&ping).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let (mut victim, mut clean) = (spawn(), spawn());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // a reflectively loaded DLL: PE headers and a marker in fresh writable+executable memory
+    let mut pe = vec![0u8; 4096];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3C] = 0x80;
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x86] = 1; // one section
+    pe[0x94] = 0xF0; // optional header size
+    pe[0x188..0x18D].copy_from_slice(b".text");
+    pe[0x198..0x19C].copy_from_slice(&0x200u32.to_le_bytes()); // raw size
+    pe[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes()); // raw offset
+    pe[0x200..0x216].copy_from_slice(b"SPINY_MEM_MARKERMARKER");
+    unsafe {
+        let h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, victim.id());
+        assert!(!h.is_null());
+        let mem = VirtualAllocEx(h, std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        assert!(!mem.is_null());
+        assert!(WriteProcessMemory(h, mem, pe.as_ptr() as _, 4096, std::ptr::null_mut()) != 0);
+        // hollowing-style change to ping's own image: one byte of its DOS stub text
+        let (mut main, mut needed) = (std::ptr::null_mut(), 0u32);
+        assert!(K32EnumProcessModulesEx(h, &mut main, size_of::<usize>() as u32, &mut needed, 3) != 0);
+        let mut was = 0u32;
+        assert!(VirtualProtectEx(h, main as _, 4096, PAGE_READWRITE, &mut was) != 0);
+        assert!(WriteProcessMemory(h, (main as usize + 0x50) as _, b"X".as_ptr() as _, 1, std::ptr::null_mut()) != 0);
+        windows_sys::Win32::Foundation::CloseHandle(h);
+    }
+    let rules = r#"rule Mem_Test { strings: $a = "SPINY_MEM_MARKERMARKER" condition: $a }"#;
+    // ping is signed by Windows: only its suspicious regions are read
+    let progs = BTreeMap::from([(ping.clone(), vec![victim.id(), clean.id()])]);
+    let hits = engine::scan_memory(&progs, &sigs(Some(rules)), &AtomicBool::new(false));
+    let (_, _) = (victim.kill(), clean.kill());
+    let mut names: Vec<String> = hits.iter().map(|f| format!("{} {}", f.kind, f.name.to_lowercase())).collect();
+    names.sort();
+    let v = victim.id();
+    assert_eq!(names, [
+        format!("suspicious injected code in memory (pid {v})"),
+        format!("suspicious module changed in memory: {} (pid {v})", ping.display().to_string().to_lowercase()),
+        "threat memory yara: mem_test".to_string(),
+    ], "{hits:?}");
 }
 
 #[test]
@@ -673,4 +722,24 @@ fn unusual_program_structure_from_the_internet() {
         ("crypted.exe".into(), "Unusual program structure (score 12: no imports, entry point in the last section, packed or encrypted code, writable code section, odd section names, no version info or manifest)".into()),
         ("dropper.exe".into(), "Unusual program structure (score 7: no imports, program appended after the end, no version info or manifest)".into()),
     ]);
+}
+
+/// Memory scan of this PC's running processes with the quick scan's signatures: time, RAM and what it flags.
+/// Run by hand: cargo test --release memory_scan_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn memory_scan_bench() {
+    let sigs = update::load_sigs(&store::data_dir(), std::env::var("SPINY_LIGHT").is_err());
+    let progs = sys::running_programs();
+    let (t0, before, done) = (std::time::Instant::now(), ram_mb(), AtomicBool::new(false));
+    let (found, peak) = std::thread::scope(|s| {
+        let peak = s.spawn(|| { let mut m = 0; while !done.load(std::sync::atomic::Ordering::Relaxed) { m = m.max(ram_mb()); std::thread::sleep(std::time::Duration::from_millis(50)); } m });
+        let found = engine::scan_memory(&progs, &sigs, &AtomicBool::new(false));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (found, peak.join().unwrap())
+    });
+    println!("memory scan of {} programs in {:?}, ram {before} MB, peak {peak} MB", progs.len(), t0.elapsed());
+    for f in found {
+        println!("  {} {} {}", f.kind, f.name, f.path);
+    }
 }
