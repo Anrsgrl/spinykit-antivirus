@@ -57,11 +57,35 @@ pub fn hex_to_yara(sig: &str, min_bytes: usize) -> Option<String> {
     (bytes >= min_bytes && !out.starts_with('[') && !out.trim_end().ends_with(']')).then(|| out.trim_end().to_string())
 }
 
-/// Fixed hex bytes with ClamAV modifiers (i nocase, w wide, a ascii too, f fullword) → YARA text string.
+/// Hex with ClamAV modifiers (i nocase, w wide, a ascii too, f fullword) → YARA text string, or a regex when it
+/// has gaps.
 fn text_string(hex: &str, mods: &str, min: usize) -> Option<String> {
-    if hex.len() < min * 2 || hex.len() % 2 != 0 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None }
-    let body: String = hex.as_bytes().chunks(2).map(|p| format!("\\x{}",std::str::from_utf8(p).unwrap())).collect();
-    let mut out = format!("\"{body}\"");
+    // fixed bytes, ?? and {n}/{n-m}/{-m}/{n-} gaps; gaps turn the text string into a regex
+    let (b, mut body, mut i, mut bytes, mut gaps) = (hex.as_bytes(), String::new(), 0, 0usize, false);
+    while i < b.len() {
+        if b[i] == b'{' {
+            let end = hex[i..].find('}')? + i;
+            let (lo, hi) = hex[i + 1..end].split_once('-').unwrap_or((&hex[i + 1..end], &hex[i + 1..end]));
+            let (lo, hi) = (if lo.is_empty() { 0 } else { lo.parse::<u32>().ok()? }, if hi.is_empty() { None } else { Some(hi.parse::<u32>().ok()?) });
+            body.push_str(&match hi { Some(h) if h < lo => return None, Some(h) => format!(".{{{lo},{h}}}"), None => return None }); // open-ended gaps are slow
+            gaps = true;
+            i = end + 1;
+        } else {
+            let pair = hex.get(i..i + 2)?;
+            if pair == "??" {
+                body.push('.');
+                gaps = true;
+            } else if pair.bytes().all(|c| c.is_ascii_hexdigit()) {
+                body.push_str(&format!("\\x{pair}"));
+                bytes += 1;
+            } else {
+                return None; // nibble wildcards, alternatives, * ...
+            }
+            i += 2;
+        }
+    }
+    if bytes < min || body.starts_with('.') || body.ends_with('}') || body.ends_with('.') { return None }
+    let mut out = if gaps { format!("/{body}/s") } else { format!("\"{body}\"") };
     for m in mods.chars() {
         out.push_str(match m {
             'i' => " nocase",
@@ -298,6 +322,7 @@ mod tests {
             &ldb_rule("Test.Count-1;Engine:51-255,Target:0;0>1;58595a5758", 4).unwrap(),
             &ldb_rule("Test.Mods-1;Engine:51-255,Target:0;0&1=0;6576696c5f7374::iwa;6e6f706521::f", 5).unwrap(),
             &ndb_rule("Test.Sect-1:1:S0+2:41424344", 6).unwrap(),
+            &ldb_rule("Test.Vb-1;Engine:81-255,Target:0;0&1;6d737662766d{2}2e646c6c::i;56423521", 7).unwrap(),
         ].join("\n");
         let rules = yara_x::compile(src.as_str()).unwrap();
         let mut s = yara_x::Scanner::new(&rules);
@@ -315,7 +340,10 @@ mod tests {
         assert_eq!(names(&mut s, b"Evil_St").len(), 1); // nocase + ascii
         assert!(names(&mut s, b"evil_st nope!").is_empty()); // "nope!" must not be there (1=0)
         assert!(names(&mut s, b"MZ ABCD").is_empty()); // not a parsed PE: no sections
-        assert!(text_string("41??42", "i", 2).is_none()); // wildcards need hex strings
+        assert_eq!(text_string("4142??43{2-4}44", "i", 2).unwrap(), r"/\x41\x42.\x43.{2,4}\x44/s nocase");
+        assert!(text_string("41{2-}42", "i", 2).is_none()); // open-ended gap
+        assert!(text_string("4?4142", "i", 2).is_none()); // nibble wildcard
+        assert!(names(&mut s, b"MZ uses MSVBVM60.DLL and VB5!").len() >= 1); // VB6 marker, nocase with a gap
         assert_eq!(offset_cond("SL+4", "a").unwrap(), "$a at pe.sections[pe.number_of_sections - 1].raw_data_offset + 4");
         assert!(offset_cond("SE1", "a").unwrap().contains("raw_data_size"));
         assert!(offset_cond("VI", "a").is_none());
