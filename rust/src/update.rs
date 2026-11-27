@@ -111,7 +111,7 @@ pub fn update_clam(dir: &Path) -> io::Result<(String, String, usize)> {
     Ok((folder.file_name().unwrap().to_string_lossy().into(), version, count))
 }
 
-/// Downloads the hash list and YARA Forge core rules, validates them, then swaps them in atomically.
+/// Downloads the hash list, YARA Forge core/extended rules and ClamAV, validates them, then swaps them in atomically.
 pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     let e = |x: io::Error| x.to_string();
     std::fs::create_dir_all(dir).map_err(e)?;
@@ -125,17 +125,23 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     }
 
     let release: Value = serde_json::from_slice(&fetch(YARA_RELEASE, None).map_err(e)?).map_err(|x| x.to_string())?;
-    let asset = release["assets"].as_array().into_iter().flatten()
-        .find(|a| a["name"] == "yara-forge-rules-core.zip").and_then(|a| a["browser_download_url"].as_str())
-        .ok_or("YARA Forge release has no core rules")?;
-    let mut z = zip::ZipArchive::new(io::Cursor::new(fetch(asset, None).map_err(e)?)).map_err(|x| x.to_string())?;
-    let name = z.file_names().flatten().find(|n| n.ends_with(".yar")).ok_or("no .yar in YARA Forge zip")?.to_string();
-    let mut src = String::new();
-    z.by_name(&name).map_err(|x| x.to_string())?.read_to_string(&mut src).map_err(e)?;
-    let (rules, skipped) = compile_rules(&src);
+    let forge = |package: &str| -> Result<(yara_x::Rules, usize), String> {
+        let zip_name = format!("yara-forge-rules-{package}.zip");
+        let asset = release["assets"].as_array().into_iter().flatten()
+            .find(|a| a["name"] == zip_name.as_str()).and_then(|a| a["browser_download_url"].as_str())
+            .ok_or(format!("YARA Forge release has no {package} rules"))?;
+        let mut z = zip::ZipArchive::new(io::Cursor::new(fetch(asset, None).map_err(e)?)).map_err(|x| x.to_string())?;
+        let name = z.file_names().flatten().find(|n| n.ends_with(".yar")).ok_or("no .yar in YARA Forge zip")?.to_string();
+        let mut src = String::new();
+        z.by_name(&name).map_err(|x| x.to_string())?.read_to_string(&mut src).map_err(e)?;
+        Ok(compile_rules(&src))
+    };
+    let (rules, skipped) = forge("core")?;
     if rules.iter().len() < 1000 {
         return Err(format!("Only {} YARA rules compiled, kept the old ones", rules.iter().len()));
     }
+    // extended = core + ~2x more rules; manual scans use it instead of core (1 hit on 64k system files in testing)
+    let extended = forge("extended").ok().filter(|(r, _)| r.iter().len() > rules.iter().len());
     // ClamAV body/logical signatures: a separate set, loaded only for manual scans (it needs ~550 MB of RAM)
     download_clam(dir);
     let clam = crate::clamyara::convert(&dir.join("clamav")).map(|(src, ok, total)| {
@@ -150,6 +156,9 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     };
     save("hashes.txt", (hashes.iter().cloned().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
     save("rules.yrx", &rules.serialize().map_err(|x| x.to_string())?)?;
+    if let Some((ext, _)) = &extended {
+        save("extended.yrx", &ext.serialize().map_err(|x| x.to_string())?)?;
+    }
     if let Ok((deep, _, _)) = &clam {
         save("clam.yrx", &deep.serialize().map_err(|x| x.to_string())?)?;
     }
@@ -162,6 +171,9 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     meta["rules"] = release["tag_name"].clone();
     meta["hashes"] = json!(hashes.len());
     meta["rules_skipped"] = json!(skipped);
+    if let Some((ext, _)) = &extended {
+        meta["rules_extended"] = json!(ext.iter().len());
+    }
     if let Ok((_, ok, total)) = clam {
         meta["clam_body"] = json!(ok);
         meta["clam_body_total"] = json!(total);
@@ -186,7 +198,8 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
         Ok(Err(e)) => { eprintln!("{name}: {e}"); None }
         Err(e) => { eprintln!("{name}: {e}"); None }
     };
-    let rules = load("rules.yrx");
+    // manual scans: YARA Forge extended (a superset of core) when it was downloaded
+    let rules = if deep && dir.join("extended.yrx").exists() { load("extended.yrx") } else { load("rules.yrx") };
     let deep = if deep { load("clam.yrx") } else { None };
     let meta = read_json(&dir.join("version.json"));
     let folder = dir.join(meta["clam_dir"].as_str().unwrap_or("-"));
