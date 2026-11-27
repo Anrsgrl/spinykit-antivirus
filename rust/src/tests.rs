@@ -34,7 +34,7 @@ fn tmp() -> Tmp {
 fn sigs(rules: Option<&str>) -> Sigs {
     let mut known = Known::default();
     known.insert(&hex::encode(Sha256::digest(BAD)), "Test-Bad");
-    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], clam: None, ver: "v1".into() }
+    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], norm: None, clam: None, ver: "v1".into() }
 }
 
 /// (kind, name, path relative to `dir`) of every finding, sorted.
@@ -1051,4 +1051,13 @@ fn notifications_are_capped_and_removable() {
     assert_eq!(store::read_json(&f).as_array().unwrap().len(), 2);
     store::remove_notes(&f, None).unwrap();
     assert!(store::read_json(&f).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn text_signatures_scan_the_normalized_copy() {
+    let d = tmp();
+    std::fs::write(d.join("x.bat"), b"@echo off\r\nSET   KEL=1").unwrap();
+    let mut s = sigs(None);
+    s.norm = Some(yara_x::compile(crate::clamyara::ndb_rule("Txt.Test-1:7:*:736574206b656c3d", 1).unwrap().as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Txt.Test-1", "x.bat")]);
 }

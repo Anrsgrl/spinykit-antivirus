@@ -110,8 +110,39 @@ fn target_cond(t: &str) -> Option<&'static str> {
         "11" => "(uint16(0) == 0x5746 or uint16(0) == 0x5743 or uint16(0) == 0x575A)",
         "12" => "(uint32(0) == 0xBEBAFECA or uint16(0) == 0x4B50)",
         "5" => "true",
-        _ => return None, // 3 HTML, 4 mail, 7 text: ClamAV matches those on normalized content
+        // HTML, mail and text signatures match ClamAV-normalized text: only the copy `normalize` makes, behind NORM
+        "7" => NORM_COND,
+        "3" => "(uint32(0) == 0x69707300 and uint16(4) == 0x796E and uint8(6) == 0x4E and uint8(7) & 1 == 1)",
+        "4" => "(uint32(0) == 0x69707300 and uint16(4) == 0x796E and uint8(6) == 0x4E and uint8(7) & 2 == 2)",
+        _ => return None,
     })
+}
+
+/// Marks the normalized copy of a text file; then one byte: 1 = looks like HTML, 2 = looks like mail.
+pub const NORM: &[u8] = b"\0spinyN";
+const NORM_COND: &str = "(uint32(0) == 0x69707300 and uint16(4) == 0x796E and uint8(6) == 0x4E)";
+
+/// ClamAV-style normalized text (lowercase, each whitespace run one space) behind NORM, for the HTML/mail/text
+/// signatures; None for binary or big files.
+/// shortcut: ClamAV's HTML normalizer also strips comments and decodes entities/script escapes, and mail
+/// signatures see decoded MIME parts; this is the text normalizer only. Add those if HTML/mail samples slip through.
+pub fn normalize(data: &[u8], ext: &str) -> Option<Vec<u8>> {
+    if data.len() > 4 << 20 || data.starts_with(b"MZ") || data[..data.len().min(4096)].contains(&0) { return None }
+    let head = data[..data.len().min(1024)].to_ascii_lowercase();
+    let has = |n: &[u8]| head.windows(n.len()).any(|w| w == n);
+    let html = [".htm", ".html", ".hta", ".xhtml", ".svg", ".mht", ".php", ".asp", ".aspx", ".jsp"].contains(&ext)
+        || has(b"<html") || has(b"<script") || has(b"<!doctype html");
+    let mail = [".eml", ".msg", ".mbox"].contains(&ext)
+        || [&b"received:"[..], b"return-path:", b"mime-version:", b"from:"].iter().any(|h| head.starts_with(h));
+    let mut out = NORM.to_vec();
+    out.push(html as u8 | (mail as u8) << 1);
+    let mut space = false;
+    for &b in data {
+        let ws = b.is_ascii_whitespace() || b == 0x0b;
+        if !(ws && space) { out.push(if ws { b' ' } else { b.to_ascii_lowercase() }) }
+        space = ws;
+    }
+    Some(out)
 }
 
 fn quote(s: &str) -> String {
@@ -151,9 +182,11 @@ pub fn ndb_rule(line: &str, id: usize) -> Option<String> {
     if p.len() < 4 { return None }
     let (name, target, off, hex) = (p[0], p[1], p[2], p[3]);
     let cond = target_cond(target)?;
+    let norm = matches!(target, "3" | "4" | "7");
+    if norm && off != "*" { return None } // offsets in the normalized text: not tracked
     let pos = offset_cond(off, "a")?;
     let y = hex_to_yara(hex, if off == "*" { 4 } else { 2 })?;
-    Some(format!("rule clam_{id} {{ meta: clam = \"{}\" strings: $a = {{ {y} }} condition: {cond} and {pos} }}\n", quote(name)))
+    Some(format!("rule {}_{id} {{ meta: clam = \"{}\" strings: $a = {{ {y} }} condition: {cond} and {pos} }}\n", if norm { "norm" } else { "clam" }, quote(name)))
 }
 
 /// Logical expression ("(0&1)|2>3", "(0|1|2)>1,2") → YARA condition over $s0..$sN.
@@ -217,6 +250,7 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     if p.len() < 4 { return None }
     let (name, tdb, logic, subs) = (p[0], p[1], p[2], &p[3..]);
     let mut conds = vec![];
+    let norm = tdb.split(',').any(|kv| matches!(kv, "Target:3" | "Target:4" | "Target:7"));
     for kv in tdb.split(',') {
         let (k, v) = kv.split_once(':')?;
         match k {
@@ -226,7 +260,11 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
                 let (a, b) = v.split_once('-').unwrap_or((v, v));
                 conds.push(format!("filesize >= {} and filesize <= {}", a.parse::<u64>().ok()?, b.parse::<u64>().ok()?));
             }
-            _ => return None, // Container, NumberOfSections, IconGroup...: needs ClamAV's context
+            "NumberOfSections" => {
+                let (a, b) = v.split_once('-').unwrap_or((v, v));
+                conds.push(format!("pe.number_of_sections >= {} and pe.number_of_sections <= {}", a.parse::<u64>().ok()?, b.parse::<u64>().ok()?));
+            }
+            _ => return None, // Container, IconGroup...: needs ClamAV's context
         }
     }
     let mut strings = String::new();
@@ -246,12 +284,13 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     }
     if subs.is_empty() { return None }
     let mut logic = expr(logic, subs.len())?;
+    if norm && !positions.is_empty() { return None } // offsets in the normalized text: not tracked
     if !positions.is_empty() {
         // anchored subsigs must match at their offset; ClamAV counts them only there
         logic = format!("({logic}) and {}", positions.join(" and "));
     }
     conds.push(format!("({logic})"));
-    Some(format!("rule clam_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
+    Some(format!("rule {}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", if norm { "norm" } else { "clam" }, quote(name), conds.join(" and ")))
 }
 
 /// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
@@ -290,6 +329,25 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_signatures_match_the_normalized_copy() {
+        let count = |rule: Option<String>, data: &[u8]| {
+            let rules = yara_x::compile(rule.unwrap().as_str()).unwrap();
+            yara_x::Scanner::new(&rules).scan(data).unwrap().matching_rules().count()
+        };
+        let raw = b"@echo off\r\nSET   KEL=1";
+        let txt = || ndb_rule("Txt.Test-1:7:*:736574206b656c3d", 1); // "set kel="
+        assert_eq!(count(txt(), raw), 0);
+        assert_eq!(count(txt(), &normalize(raw, ".bat").unwrap()), 1);
+        // HTML-only signatures need a file that looks like HTML
+        let html = || ndb_rule("Html.Test-1:3:*:736574206b656c3d", 2);
+        assert_eq!(count(html(), &normalize(raw, ".bat").unwrap()), 0);
+        assert_eq!(count(html(), &normalize(raw, ".html").unwrap()), 1);
+        assert!(normalize(b"MZ\x90\0", ".exe").is_none());
+        assert!(ndb_rule("Txt.Test-2:7:0:736574206b656c3d", 3).is_none()); // anchored: not tracked
+        assert!(ldb_rule("Win.Test-1;Engine:51-255,Target:1,NumberOfSections:3-5;0;6869206869", 4).unwrap().contains("pe.number_of_sections >= 3"));
+    }
 
     #[test]
     fn hex_syntax() {
@@ -371,7 +429,7 @@ mod debug {
                 for (i, line) in String::from_utf8_lossy(&raw).lines().enumerate() {
                     let ok = match kind.as_str() {
                         "ndb" => super::ndb_rule(line, 0).is_some(),
-                        "ldb" => line.contains("::") || line.contains("Container") || super::ldb_rule(line, 0).is_some(),
+                        "ldb" => line.contains("Container") || super::ldb_rule(line, 0).is_some(),
                         _ => true,
                     };
                     let skip = (kind == "ndb" && (line.split(':').nth(2).is_some_and(|o| o.starts_with('S'))

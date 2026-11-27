@@ -155,7 +155,8 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     if let Some((ext, _)) = &extended {
         save("extended.yrx", &ext.serialize().map_err(|x| x.to_string())?)?;
     }
-    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
+    // "c2": the converter's version, bump it when clamyara converts more, so the body rules get rebuilt
+    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c3", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
     let old_meta = read_json(&dir.join("version.json"));
     let clam = if clam_ver.as_ref().ok().is_some_and(|v| old_meta["clam_body_ver"] == v.as_str()) && has_body_rules(dir) {
         Err(io::Error::other("unchanged")) // same ClamAV databases as last time: keep the compiled parts
@@ -202,8 +203,11 @@ pub fn has_body_rules(dir: &Path) -> bool {
 /// Compiles converted ClamAV rules in parts of 70k, one after the other: one big compile needed ~6 GB of RAM, a
 /// part needs a fraction. All parts are written first, then swapped in, so a failure keeps the old set.
 fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
-    let lines: Vec<&str> = src.lines().filter(|l| l.starts_with("rule ")).collect();
+    // the HTML/mail/text rules go to their own small set: only normalized text is scanned with it
+    let (norm, lines): (Vec<&str>, Vec<&str>) = src.lines().filter(|l| l.starts_with("rule ")).partition(|l| l.starts_with("rule norm_"));
     let imports = "import \"pe\"\n";
+    let (rules, _) = compile_rules(&norm.iter().map(|l| format!("{l}\n")).collect::<String>());
+    std::fs::write(dir.join("text.yrx"), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
     let parts = lines.chunks(70_000).count();
     for (i, part) in lines.chunks(70_000).enumerate() {
         let text: String = part.iter().map(|l| format!("{l}\n")).collect();
@@ -243,8 +247,9 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     }
     let clam = Clam::open(&folder).ok();
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
-    let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b1"; // b1: behaviour.yar version, bump on change // cached hits from a lighter scan don't count
-    Sigs { known, rules, deep, clam, ver }
+    let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b2"; // b2: behaviour.yar + normalized-text rules version, bump on change // cached hits from a lighter scan don't count
+    let norm = if deep.is_empty() { None } else { load("text.yrx") };
+    Sigs { known, rules, deep, norm, clam, ver }
 }
 
 /// Asks CIRCL hashlookup about SHA-1 hashes (only hashes are sent). Returns {sha1: source that flags it}.

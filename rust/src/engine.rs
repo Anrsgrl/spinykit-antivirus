@@ -271,6 +271,7 @@ pub struct Sigs {
     pub known: Known,
     pub rules: Option<yara_x::Rules>,
     pub deep: Vec<yara_x::Rules>, // ClamAV body/logical rules in parts (~800 MB in all), loaded only for manual scans
+    pub norm: Option<yara_x::Rules>, // ClamAV's HTML/mail/text rules, for normalized text; loaded with `deep`
     pub clam: Option<Clam>,
     pub ver: String, // cached engine hits are reused only while this matches
 }
@@ -306,11 +307,11 @@ fn shown_name(m: &yara_x::Rule) -> String {
 }
 
 /// One YARA-X scanner per rule set (core, and ClamAV body rules during manual scans). One per thread.
-pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>);
+pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>, Option<yara_x::Scanner<'r>>);
 
 impl<'r> Scanners<'r> {
     pub fn new(sigs: &'r Sigs) -> Self {
-        Scanners(sigs.rules.iter().chain(&sigs.deep).chain([behaviour_rules()]).map(yara_scanner).collect())
+        Scanners(sigs.rules.iter().chain(&sigs.deep).chain([behaviour_rules()]).map(yara_scanner).collect(), sigs.norm.as_ref().map(yara_scanner))
     }
 }
 
@@ -513,6 +514,10 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
     } else {
         vec![]
     };
+    // ClamAV's HTML/mail/text signatures (part of the body rules) match a normalized copy of text files
+    if let Some(s) = &mut scanner.1 && let Some(norm) = crate::clamyara::normalize(data, ext) && let Ok(r) = s.scan(&norm) {
+        hits.extend(r.matching_rules().map(|m| shown_name(&m)));
+    }
     let sections = pe_sections(data);
     if let Some(clam) = &sigs.clam {
         hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
