@@ -210,8 +210,8 @@ fn watch_reports_changes_in_subfolders() {
     std::thread::sleep(std::time::Duration::from_millis(200)); // let the watcher start
     let f = d.join(r"a\b\new.exe");
     std::fs::write(&f, b"MZ").unwrap();
-    let got = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    assert_eq!(got, f);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rx.recv_deadline(end).unwrap() != f {} // the folder's own change may come first
 }
 
 #[test]
@@ -499,6 +499,7 @@ fn yara_noise() {
     }
     println!("{n} files in {:?}, {} rules matched", t.elapsed(), counts.len());
     for (k, (c, ex)) in counts { println!("{c:>6} {k}: {ex}") }
+}
 
 #[test]
 fn process_start_known_program_is_stopped() {
@@ -529,4 +530,89 @@ fn process_start_command_line_is_flagged() {
     assert!(found[0].name.starts_with("Script: Deletes shadow copies (ransomware) (command line: "), "{found:?}");
     assert!(stopped);
     child.wait().unwrap();
+}
+
+// WinRAR 7 archives of bad.bin (= BAD): plain, password on the data, password on the headers too
+const RAR_PLAIN: &str = "526172211a0701003392b5e50a010506000501018080009e7a4e9b2302030b970004970020a5509bfa800000076261642e62696e0a03024cb94206977edd0170726574656e642074686973206973206d616c776172651d77565103050400";
+const RAR_ENC: &str = "526172211a0701003392b5e50a010506000501018080003dc3077c5402033ca00004970020297aa6fa800000076261642e62696e300100030f77ec2b8abc3ebff0fbed08982a5bfb25c80febd13a2cb284ff4625e2d128761b2bd1732dfde5dacdf249b5930a03024cb94206977edd0112bfa7ea027f246098a400ad00b93a55b95ef0c7b6d596b5357cf7a05f9e665b1d77565103050400";
+const RAR_HDR: &str = "526172211a070100c4a4f01721040000010fe3c7707897a945af21c0775406bac2fc782e505668f77c780f2f2a09bb464b2c56f869826560a2152f525ad131cc1a5c1125f02b8e74795ba6b510b4be06f630e102a04c98ec52504629ab0d0c73da6c602a7ce02bfd8657111230aa8b25bca4a8a028f79767d909a9ba87b1eb5319712c13c144e2d22ee2afa06486ed5bf14b52b7fbbe4d97e6838b9ed8977f1f78af4b81c804dc48ce220b7454a94df779de13a19f05c8b5be308a32fa7c1f6a1c089d6ba2a1bd0329814ff3b0036021d1e87f699e92cadc349e72c5e8db47a6d799e0d568af36e27d8afa01e0ccb5bcf1c74a1ea0524653701d48431010";
+
+/// Packs `src/<member>` with Windows' bsdtar in the given format.
+fn bsdtar(out: &Path, args: &[&str], src: &Path, member: &str) {
+    let tar = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\tar.exe");
+    let ok = std::process::Command::new(tar).arg("-c").args(args).arg("-f").arg(out).arg("-C").arg(src).arg(member).status().unwrap();
+    assert!(ok.success(), "{args:?}");
+}
+
+#[test]
+fn archives_nested_three_deep_across_formats() {
+    let d = tmp();
+    let src = tmp();
+    // outer.zip > mid.7z > inner.zip > bad.bin, plus a docx with an embedded payload
+    std::fs::write(src.join("inner.zip"), zip_bytes(&[("bad.bin", BAD)])).unwrap();
+    bsdtar(&src.join("mid.7z"), &["--format=7zip"], &src, "inner.zip");
+    std::fs::write(d.join("outer.zip"), zip_bytes(&[("mid.7z", &std::fs::read(src.join("mid.7z")).unwrap())])).unwrap();
+    std::fs::write(d.join("r.zip"), zip_bytes(&[("x.rar", &hex::decode(RAR_PLAIN).unwrap())])).unwrap();
+    std::fs::write(d.join("doc.docx"), zip_bytes(&[("word/document.xml", b"<w/>"), ("word/embeddings/oleObject1.bin", BAD)])).unwrap();
+    // one level too deep: a.zip > b.zip > c.zip > d.zip > bad.bin is not opened at the last step
+    let deep = ["c.zip", "b.zip", "a.zip"].iter().fold(zip_bytes(&[("bad.bin", BAD)]), |inner, n| zip_bytes(&[(n, &inner)]));
+    std::fs::write(d.join("deep.zip"), deep).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("threat", "Test-Bad", "doc.docx > word/embeddings/oleObject1.bin"),
+        t("threat", "Test-Bad", "outer.zip > mid.7z > inner.zip > bad.bin"),
+        t("threat", "Test-Bad", "r.zip > x.rar > bad.bin"),
+    ]);
+}
+
+#[test]
+fn more_bsdtar_formats() {
+    let d = tmp();
+    let src = tmp();
+    std::fs::write(src.join("bad.bin"), BAD).unwrap();
+    for (name, args) in [("p.img", &["--format=iso9660"][..]), ("p.cpio", &["--format=cpio"]), ("p.xar", &["--format=xar"]), ("p.tar.zst", &["--zstd"])] {
+        bsdtar(&d.join(name), args, &src, "bad.bin");
+    }
+    let paths: Vec<String> = run(&d, &sigs(None), None, &HashSet::new()).into_iter().map(|f| f.2).collect();
+    assert_eq!(paths, ["p.cpio > bad.bin", "p.img > bad.bin", "p.tar.zst > bad.bin", "p.xar > bad.bin"]);
+}
+
+#[test]
+fn self_extractors_are_opened() {
+    let d = tmp();
+    let src = tmp();
+    std::fs::write(src.join("bad.bin"), BAD).unwrap();
+    bsdtar(&src.join("p.7z"), &["--format=7zip"], &src, "bad.bin");
+    // a real (signed) program as the stub; its certificate sits before the appended archive, as in WinRAR's SFX
+    let stub = std::fs::read(PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\find.exe")).unwrap();
+    for (name, archive) in [("z.exe", zip_bytes(&[("bad.bin", BAD)])), ("s.exe", std::fs::read(src.join("p.7z")).unwrap()),
+                            ("r.exe", hex::decode(RAR_PLAIN).unwrap())] {
+        std::fs::write(d.join(name), [&stub[..], &archive].concat()).unwrap();
+    }
+    std::fs::write(d.join("plain.exe"), &stub).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("threat", "Test-Bad", "r.exe > bad.bin"),
+        t("threat", "Test-Bad", "s.exe > bad.bin"),
+        t("threat", "Test-Bad", "z.exe > bad.bin"),
+    ]);
+}
+
+#[test]
+fn encrypted_archives_from_the_internet() {
+    let d = tmp();
+    let src = tmp();
+    std::fs::write(src.join("bad.bin"), BAD).unwrap();
+    bsdtar(&src.join("e.zip"), &["--format=zip", "--options=zip:encryption=zipcrypt", "--passphrase=secret"], &src, "bad.bin");
+    let enc_zip = std::fs::read(src.join("e.zip")).unwrap();
+    for (name, data) in [("e.zip", enc_zip.clone()), ("e.rar", hex::decode(RAR_ENC).unwrap()), ("h.rar", hex::decode(RAR_HDR).unwrap()),
+                         ("plain.rar", hex::decode(RAR_PLAIN).unwrap()), ("local.zip", enc_zip)] {
+        std::fs::write(d.join(name), data).unwrap();
+        if name != "local.zip" {
+            std::fs::write(format!("{}:Zone.Identifier", d.join(name).display()), "[ZoneTransfer]\nZoneId=3\n").unwrap();
+        }
+    }
+    let name = "Encrypted archive (password-protected) from the internet";
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("suspicious", name, "e.rar"), t("suspicious", name, "e.zip"), t("suspicious", name, "h.rar"),
+        t("threat", "Test-Bad", "plain.rar > bad.bin"),
+    ]);
 }
