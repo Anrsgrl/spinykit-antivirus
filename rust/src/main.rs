@@ -5,6 +5,7 @@
 
 mod clamyara;
 mod engine;
+mod script;
 mod store;
 mod sys;
 mod update;
@@ -52,12 +53,6 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/assets/jetbrains-mono.woff2" => (include_bytes!("../../assets/jetbrains-mono.woff2"), "font/woff2"),
         _ => return None,
     })
-}
-
-fn quick_dirs() -> [PathBuf; 3] {
-    let home = engine::dirs_home();
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.clone());
-    [home.join("Downloads"), home.join("Desktop"), appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup")]
 }
 
 struct App {
@@ -198,7 +193,7 @@ impl App {
                 progs = sys::running_programs();
                 autostart = sys::autostart_files();
                 // Kaspersky/Norton-style quick scan: memory, autostart, and where downloads and droppers land
-                let dirs: Vec<PathBuf> = quick_dirs().into_iter().chain([std::env::temp_dir()]).filter(|d| d.is_dir()).collect();
+                let dirs: Vec<PathBuf> = engine::quick_dirs().into_iter().chain([std::env::temp_dir()]).filter(|d| d.is_dir()).collect();
                 // a folder inside another listed folder is walked once, not twice
                 let dirs = dirs.iter().filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o))).cloned().collect();
                 let first: std::collections::BTreeSet<PathBuf> = progs.keys().cloned().chain(autostart.iter().cloned()).collect();
@@ -265,7 +260,7 @@ impl App {
 
     /// Real-time: polls Downloads, Desktop and Startup every 2 s and checks files once they stop changing.
     fn watch(&self) {
-        let dirs = quick_dirs();
+        let dirs = engine::quick_dirs();
         let startup = dirs[2].to_string_lossy().to_lowercase();
         let downloads = dirs[0].to_string_lossy().to_lowercase();
         let mut state = store::PollState::new();

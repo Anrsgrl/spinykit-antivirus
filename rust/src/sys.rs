@@ -197,3 +197,19 @@ pub fn autostart_files() -> Vec<PathBuf> {
     }
     out
 }
+
+/// Where Windows really keeps Downloads, Desktop and Startup (users often move Downloads to another drive).
+pub fn known_folders() -> Option<[PathBuf; 3]> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Startup, SHGetKnownFolderPath};
+    let get = |id: &windows_sys::core::GUID| unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
+        let path = ok.then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len)))
+        });
+        windows_sys::Win32::System::Com::CoTaskMemFree(p as *const c_void);
+        path
+    };
+    Some([get(&FOLDERID_Downloads)?, get(&FOLDERID_Desktop)?, get(&FOLDERID_Startup)?])
+}

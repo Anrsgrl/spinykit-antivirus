@@ -370,11 +370,15 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
         hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
     }
     hits.extend(pe_flags(&sections).into_iter().map(|f| format!("~{f}")));
+    if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
+        hits.extend(crate::script::check(data));
+    }
     hits
 }
 
+/// PUA (adware, tools) and weaker script patterns are "suspicious"; everything else is a threat.
 fn clam_kind(name: &str) -> &'static str {
-    if name.contains("PUA.") { "suspicious" } else { "threat" }
+    if name.contains("PUA.") || name.starts_with("Suspicious script") { "suspicious" } else { "threat" }
 }
 
 /// Hash list, ClamAV and YARA for one archive member held in memory.
@@ -584,7 +588,9 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     }
     for h in entry.hits.iter().filter(|h| !h.starts_with('~')) {
         if !(trusted && h.starts_with("ClamAV")) {
-            found.push(finding(if h.starts_with("ClamAV: PUA.") { "suspicious" } else { "threat" }, h, &shown));
+            // admin-installed scripts (e.g. Node.js's installer fetching Chocolatey) are only flagged as suspicious
+            let kind = if h.starts_with("Script:") && list_kind == "suspicious" { "suspicious" } else { clam_kind(h) };
+            found.push(finding(kind, h, &shown));
         }
     }
     if depth == 0 {
@@ -664,7 +670,7 @@ pub fn walk(roots: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> + Send {
 /// Only a few hundred paths are in flight at once, whatever the number of files.
 pub fn scan(paths: impl Iterator<Item = PathBuf> + Send, sigs: &Sigs, cache: Option<&Cache>, ignored: &HashSet<String>,
             stop: &AtomicBool, mut on_file: impl FnMut(&Path, Option<&str>), mut on_find: impl FnMut(Finding)) {
-    let downloads = dirs_home().join("Downloads").to_string_lossy().to_lowercase();
+    let downloads = quick_dirs()[0].to_string_lossy().to_lowercase();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     let (path_tx, path_rx) = crossbeam_channel::bounded::<PathBuf>(workers * 32);
     let (res_tx, res_rx) = crossbeam_channel::bounded(workers * 32);
@@ -714,6 +720,18 @@ pub fn scan(paths: impl Iterator<Item = PathBuf> + Send, sigs: &Sigs, cache: Opt
             c.put(&batch);
         }
     });
+}
+
+/// Downloads, Desktop, Startup: where Windows really keeps them (they may be moved to another drive).
+pub fn quick_dirs() -> [PathBuf; 3] {
+    if std::env::var_os("SPINYKIT_HOME").is_none() {
+        if let Some(dirs) = sys::known_folders() {
+            return dirs;
+        }
+    }
+    let home = dirs_home();
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.clone());
+    [home.join("Downloads"), home.join("Desktop"), appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup")]
 }
 
 pub fn dirs_home() -> PathBuf {
