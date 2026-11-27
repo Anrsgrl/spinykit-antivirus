@@ -9,6 +9,7 @@ mod engine;
 mod script;
 mod store;
 mod sys;
+mod unpack;
 mod update;
 #[cfg(test)]
 mod tests;

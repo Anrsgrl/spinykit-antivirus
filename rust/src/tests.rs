@@ -373,11 +373,16 @@ fn memory_scan_finds_marker_in_running_process() {
     let mut child = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", "$x = 'SPINY' + '_MEM_' + ('MARKER' * 2); Start-Sleep 30"])
         .spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
     let rules = r#"rule Mem_Test { strings: $a = "SPINY_MEM_MARKERMARKER" wide ascii condition: $a }"#;
     // a path that doesn't exist: treated as an unsigned program (all memory read) whose file was deleted
     let progs = BTreeMap::from([(PathBuf::from("C:/fake/unsigned.exe"), vec![child.id()])]);
-    let hits = engine::scan_memory(&progs, &sigs(Some(rules)), &AtomicBool::new(false));
+    let s = sigs(Some(rules));
+    let mut hits = vec![];
+    for _ in 0..20 { // PowerShell takes a while to start on a busy machine
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        hits = engine::scan_memory(&progs, &s, &AtomicBool::new(false));
+        if hits.len() > 1 { break }
+    }
     let _ = child.kill();
     assert_eq!(hits.iter().map(|f| (f.kind, f.name.as_str())).collect::<Vec<_>>(),
                [("suspicious", "Program file deleted while running"), ("threat", "Memory YARA: Mem_Test")]);
@@ -987,4 +992,21 @@ fn only_fixed_disks_are_memory_mapped() {
     assert!(!sys::can_vanish(&windows));
     assert!(sys::can_vanish(Path::new(r"\\server\share\x.exe")));
     assert!(sys::can_vanish(Path::new(r"\\?\UNC\server\share\x.exe")));
+}
+
+#[test]
+fn upx_packed_program_is_scanned_unpacked() {
+    let d = tmp();
+    // packed, the marker is there once; only unpacking (a 12-byte copy) makes "SPINY_MARKERSPINY_MARKER"
+    let packed = crate::unpack::nrv2b_pack(b"MZ..SPINY_MARKER", &[(12, 12)]);
+    let mut pe = tiny_pe(&[("UPX0", 0xE000_0080, vec![]), ("UPX1", 0xE000_0040, packed.clone())], 1, &[]);
+    let mut head = b"UPX!\x0d\x09\x02\x08".to_vec(); // magic, version, format, method 2 (NRV2B), level
+    head.extend([0; 8]);
+    head.extend(28u32.to_le_bytes()); // unpacked size
+    head.extend((packed.len() as u32).to_le_bytes());
+    pe[0x300..0x300 + head.len()].copy_from_slice(&head);
+    std::fs::write(d.join("packed.exe"), &pe).unwrap();
+    let s = sigs(Some(r#"rule Spiny_Twice { strings: $a = "SPINY_MARKERSPINY_MARKER" condition: $a }"#));
+    let found = run(&d, &s, None, &HashSet::new());
+    assert!(found.contains(&t("threat", "YARA: Spiny_Twice (inside UPX-packed code)", "packed.exe")), "{found:?}");
 }

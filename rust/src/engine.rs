@@ -516,6 +516,11 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
         hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
     }
     hits.extend(pe_flags(&sections).into_iter().map(|f| format!("~{f}")));
+    // UPX hides the real code from signatures: scan it unpacked too
+    if let Some(inner) = crate::unpack::upx(data, &sections.iter().map(|s| (s.0.as_str(), s.2)).collect::<Vec<_>>()) {
+        hits.extend(yara_names(scanner, &inner).into_iter().filter(|h| !h.starts_with('~') && !hits.contains(h))
+            .map(|h| format!("{h} (inside UPX-packed code)")).collect::<Vec<_>>());
+    }
     hits.extend(pe_score(data, &sections).map(|f| format!("~{f}")));
     if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
         hits.extend(crate::script::check(data));
