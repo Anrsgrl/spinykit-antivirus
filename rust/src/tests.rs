@@ -766,3 +766,57 @@ fn quarantine_stops_program_and_its_autostart() {
     sys::remove_autostart_of(&exe); // clean up before asserting
     assert!(back);
 }
+
+/// Where the RAM of the ClamAV rule set goes: 50k converted rules as they are, with a trivial condition, and
+/// with short names. Run by hand: cargo test --release clam_rule_ram -- --ignored --nocapture
+#[test]
+#[ignore]
+fn clam_rule_ram() {
+    let (src, _, _) = crate::clamyara::convert(&store::data_dir().join("clamav")).unwrap();
+    let pick = std::env::var("SPINY_PICK").unwrap_or_default(); // "regex", "wide", or empty for the first rules
+    let lines: Vec<&str> = src.lines().skip(1).filter(|l| match pick.as_str() {
+        "regex" => l.contains("/s "), "wide" => l.contains(" wide") && !l.contains("/s "), _ => true,
+    }).take(50_000).collect();
+    let variants: [(&str, Box<dyn Fn(&str) -> String>); 3] = [
+        ("as converted", Box::new(|l: &str| l.to_string())),
+        ("condition = any of them", Box::new(|l: &str| format!("{} condition: any of them }}", &l[..l.find("condition:").unwrap()]))),
+        ("no meta", Box::new(|l: &str| { let a = l.find("meta:").unwrap(); let b = l.find("strings:").unwrap(); format!("{}{}", &l[..a], &l[b..]) })),
+    ];
+    for (name, f) in variants {
+        let text: String = lines.iter().map(|l| f(l) + "\n").collect();
+        let (rules, _) = update::compile_rules(&format!("import \"pe\"\n{text}"));
+        let bytes = rules.serialize().unwrap();
+        drop(rules);
+        let before = ram_mb();
+        let r = yara_x::Rules::deserialize(&bytes).unwrap();
+        let loaded = ram_mb();
+        let s = yara_x::Scanner::new(&r);
+        println!("{name}: {} rules, file {} MB, loaded +{} MB, scanner +{} MB", r.iter().len(), bytes.len() >> 20, loaded - before, ram_mb() - loaded);
+        drop(s);
+    }
+}
+
+/// All converted ClamAV rules split into N separately compiled sets: total RAM and scan time of 300 files.
+/// Run by hand: SPINY_SHARDS=4 cargo test --release clam_shards -- --ignored --nocapture
+#[test]
+#[ignore]
+fn clam_shards() {
+    let n: usize = std::env::var("SPINY_SHARDS").map_or(1, |v| v.parse().unwrap());
+    let (src, _, _) = crate::clamyara::convert(&store::data_dir().join("clamav")).unwrap();
+    let lines: Vec<&str> = src.lines().skip(1).collect();
+    let per = lines.len().div_ceil(n);
+    let blobs: Vec<Vec<u8>> = lines.chunks(per).map(|c| {
+        let text: String = c.iter().map(|l| format!("{l}\n")).collect();
+        update::compile_rules(&format!("import \"pe\"\n{text}")).0.serialize().unwrap()
+    }).collect();
+    let before = ram_mb();
+    let sets: Vec<yara_x::Rules> = blobs.iter().map(|b| yara_x::Rules::deserialize(b).unwrap()).collect();
+    let loaded = ram_mb();
+    let mut scanners: Vec<yara_x::Scanner> = sets.iter().map(yara_x::Scanner::new).collect();
+    let files: Vec<Vec<u8>> = walkdir::WalkDir::new(r"C:\Program Files\Git").into_iter().flatten().filter(|e| e.file_type().is_file())
+        .filter_map(|e| std::fs::read(e.path()).ok()).filter(|d| d.len() < 32 << 20).take(300).collect();
+    let t = std::time::Instant::now();
+    let hits: usize = files.iter().map(|d| scanners.iter_mut().map(|s| s.scan(d).map_or(0, |r| r.matching_rules().len())).sum::<usize>()).sum();
+    println!("{n} shards: files {} MB, loaded +{} MB, scanners +{} MB, 300 files in {:?}, {hits} hits",
+             blobs.iter().map(|b| b.len()).sum::<usize>() >> 20, loaded - before, ram_mb() - loaded, t.elapsed());
+}
