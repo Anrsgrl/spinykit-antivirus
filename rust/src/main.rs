@@ -101,7 +101,7 @@ impl App {
         json!({
             "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
-            "deep": if data_dir().join("clam.yrx").exists() { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
+            "deep": if update::has_body_rules(&data_dir()) { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
             "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0,
             "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
             "windows": true,
@@ -180,7 +180,7 @@ impl App {
         self.sigs(); // wait for the first load
         let _busy = self.busy.lock().unwrap();
         // manual scans add ClamAV's body/logical rules; they are dropped again when the scan ends
-        let sigs = if data_dir().join("clam.yrx").exists() {
+        let sigs = if update::has_body_rules(&data_dir()) {
             self.js("progress", &[json!(0), json!("Loading ClamAV body signatures…")]);
             Arc::new(update::load_sigs(&data_dir(), true))
         } else {
@@ -339,20 +339,22 @@ impl App {
             if !self.setting("realtime") || ready.is_empty() {
                 continue;
             }
-            // a new program, script, archive or document in Downloads/Desktop/Startup gets ClamAV's body rules too:
-            // loaded for this check (~1 s) and dropped right after, so the background RAM stays low
+            // a new program, script, archive or document in Downloads/Desktop/Startup gets ClamAV's body rules too,
+            // in a short-lived child process: its ~1 GB is gone when it exits (freed in-process, Windows' heap kept it)
             let deep = ready.iter().any(|p| under(p, &full) && engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), &[]));
-            let sigs = if deep && data_dir().join("clam.yrx").exists() {
-                Arc::new(update::load_sigs(&data_dir(), true))
-            } else {
-                self.sigs()
-            };
-            let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
-            for p in ready {
+            let files: Vec<(PathBuf, bool)> = ready.iter().map(|p| (p.clone(), low(p).starts_with(&downloads))).collect();
+            let results = if deep && update::has_body_rules(&data_dir()) { deep_check(&files) } else { None }.unwrap_or_else(|| {
+                let sigs = self.sigs();
+                let mut scanner = engine::Scanners::new(&sigs);
+                files.iter().filter_map(|(p, dl)| {
+                    let (entry, found) = engine::check_file(p, &sigs, &mut scanner, None, *dl, &ignored, 0).ok()?;
+                    Some((p.clone(), entry.sha256, found))
+                }).collect()
+            });
+            for (p, sha256, mut found) in results {
                 let lower = low(&p);
-                let Ok((entry, mut found)) = engine::check_file(&p, &sigs, &mut scanner, None, lower.starts_with(&downloads), &ignored, 0) else { continue };
-                if lower.starts_with(&startup) && found.is_empty() && !ignored.contains(&entry.sha256) {
+                if lower.starts_with(&startup) && found.is_empty() && !ignored.contains(&sha256) {
                     // classic persistence spot
                     found.push(engine::Finding { kind: "suspicious", name: "New program set to run at startup".into(), path: p.to_string_lossy().into() });
                 }
@@ -413,7 +415,7 @@ impl App {
                 if !self.setting("usb") {
                     continue;
                 }
-                let sigs = if data_dir().join("clam.yrx").exists() { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
+                let sigs = if update::has_body_rules(&data_dir()) { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
                 let ignored = store::load_ignore(&data_dir().join("ignore.json"));
                 let mut found = engine::drive_findings(&root);
                 engine::scan(engine::drive_files(&root), &sigs, None, &ignored, &AtomicBool::new(false), |_, _| {}, |f| found.push(f));
@@ -458,7 +460,44 @@ fn decoy_dirs() -> Vec<PathBuf> {
     vec![docs, engine::quick_dirs()[1].clone()]
 }
 
+/// `spinykit.exe --check`, file paths on stdin ("1" or "0" for "in Downloads", then the path, one per line): checks
+/// them with every signature set, ClamAV's body rules included, prints [[path, sha256, [[kind, name, path]...]]...].
+fn check_mode() {
+    let sigs = update::load_sigs(&data_dir(), true);
+    let mut scanner = engine::Scanners::new(&sigs);
+    let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+    let out: Vec<Value> = std::io::stdin().lines().map_while(Result::ok).filter(|l| l.len() > 1).filter_map(|l| {
+        let (dl, p) = l.split_at(1);
+        let (entry, found) = engine::check_file(std::path::Path::new(p), &sigs, &mut scanner, None, dl == "1", &ignored, 0).ok()?;
+        Some(json!([p, entry.sha256, found.iter().map(|f| json!([f.kind, f.name, f.path])).collect::<Vec<_>>()]))
+    }).collect();
+    println!("{}", json!(out));
+}
+
+/// Runs check_mode in a child process; None if it couldn't (then the caller checks with the light signatures).
+fn deep_check(files: &[(PathBuf, bool)]) -> Option<Vec<(PathBuf, String, Vec<engine::Finding>)>> {
+    use std::io::Write as _;
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(std::env::current_exe().ok()?).arg("--check").creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let input: String = files.iter().map(|(p, dl)| format!("{}{}\n", *dl as u8, p.display())).collect();
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?; // dropped here: the child sees the end of its input
+    let out = child.wait_with_output().ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok().filter(|_| out.status.success())?;
+    Some(v.as_array()?.iter().filter_map(|r| {
+        let found = r[2].as_array()?.iter().map(|f| engine::Finding {
+            kind: if f[0] == "threat" { "threat" } else { "suspicious" },
+            name: f[1].as_str().unwrap_or_default().into(), path: f[2].as_str().unwrap_or_default().into(),
+        }).collect();
+        Some((PathBuf::from(r[0].as_str()?), r[1].as_str()?.to_string(), found))
+    }).collect())
+}
+
 fn main() -> wry::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--check") {
+        check_mode();
+        return Ok(());
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let mut settings = json!({"cloud": false, "realtime": true, "daily": true, "last_quick": 0, "usb": true, "weekly": false, "last_full": 0});
     if let Value::Object(saved) = read_json(&data_dir().join("settings.json")) {

@@ -142,12 +142,8 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     }
     // extended = core + ~2x more rules; manual scans use it instead of core (1 hit on 64k system files in testing)
     let extended = forge("extended").ok().filter(|(r, _)| r.iter().len() > rules.iter().len());
-    // ClamAV body/logical signatures: a separate set, loaded only for manual scans (it needs ~550 MB of RAM)
+    // ClamAV body/logical signatures: a separate set, loaded only for manual scans (it needs ~800 MB of RAM)
     download_clam(dir);
-    let clam = crate::clamyara::convert(&dir.join("clamav")).map(|(src, ok, total)| {
-        let (deep, _) = compile_rules(&src);
-        (deep, ok, total)
-    });
 
     let save = |name: &str, bytes: &[u8]| -> Result<(), String> {
         let tmp = dir.join(format!("{name}.tmp"));
@@ -159,9 +155,16 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     if let Some((ext, _)) = &extended {
         save("extended.yrx", &ext.serialize().map_err(|x| x.to_string())?)?;
     }
-    if let Ok((deep, _, _)) = &clam {
-        save("clam.yrx", &deep.serialize().map_err(|x| x.to_string())?)?;
-    }
+    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
+    let old_meta = read_json(&dir.join("version.json"));
+    let clam = if clam_ver.as_ref().ok().is_some_and(|v| old_meta["clam_body_ver"] == v.as_str()) && has_body_rules(dir) {
+        Err(io::Error::other("unchanged")) // same ClamAV databases as last time: keep the compiled parts
+    } else {
+        crate::clamyara::convert(&dir.join("clamav")).and_then(|(src, ok, total)| {
+            save_body_rules(dir, &src).map_err(io::Error::other)?;
+            Ok((ok, total))
+        })
+    };
 
     let mut meta = read_json(&dir.join("version.json"));
     if !meta.is_object() {
@@ -174,9 +177,10 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     if let Some((ext, _)) = &extended {
         meta["rules_extended"] = json!(ext.iter().len());
     }
-    if let Ok((_, ok, total)) = clam {
+    if let (Ok((ok, total)), Ok(v)) = (clam, &clam_ver) {
         meta["clam_body"] = json!(ok);
         meta["clam_body_total"] = json!(total);
+        meta["clam_body_ver"] = json!(v);
     }
     match update_clam(dir) {
         Ok((folder, version, count)) => {
@@ -188,6 +192,32 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     }
     write_json(&dir.join("version.json"), &meta).map_err(e)?;
     Ok(meta)
+}
+
+/// Whether the compiled ClamAV body rules (body-0.yrx, body-1.yrx, ...) are there.
+pub fn has_body_rules(dir: &Path) -> bool {
+    dir.join("body-0.yrx").exists()
+}
+
+/// Compiles converted ClamAV rules in parts of 70k, one after the other: one big compile needed ~6 GB of RAM, a
+/// part needs a fraction. All parts are written first, then swapped in, so a failure keeps the old set.
+fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
+    let lines: Vec<&str> = src.lines().filter(|l| l.starts_with("rule ")).collect();
+    let imports = "import \"pe\"\n";
+    let parts = lines.chunks(70_000).count();
+    for (i, part) in lines.chunks(70_000).enumerate() {
+        let text: String = part.iter().map(|l| format!("{l}\n")).collect();
+        let (rules, _) = compile_rules(&format!("{imports}{text}"));
+        std::fs::write(dir.join(format!("body-{i}.yrx.tmp")), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+    }
+    for i in 0..parts {
+        std::fs::rename(dir.join(format!("body-{i}.yrx.tmp")), dir.join(format!("body-{i}.yrx"))).map_err(|x| x.to_string())?;
+    }
+    for i in parts.. { // fewer parts than last time: drop the rest
+        if std::fs::remove_file(dir.join(format!("body-{i}.yrx"))).is_err() { break }
+    }
+    let _ = std::fs::remove_file(dir.join("clam.yrx")); // the old single-file set
+    Ok(())
 }
 
 /// `deep` also loads the ClamAV body/logical rules (manual scans only).
@@ -202,7 +232,7 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     };
     // manual scans: YARA Forge extended (a superset of core) when it was downloaded
     let rules = if deep && dir.join("extended.yrx").exists() { load("extended.yrx") } else { load("rules.yrx") };
-    let deep = if deep { load("clam.yrx") } else { None };
+    let deep: Vec<yara_x::Rules> = if deep { (0..).map_while(|i| dir.join(format!("body-{i}.yrx")).exists().then(|| load(&format!("body-{i}.yrx")))).flatten().collect() } else { vec![] };
     let meta = read_json(&dir.join("version.json"));
     let folder = dir.join(meta["clam_dir"].as_str().unwrap_or("-"));
     for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -213,7 +243,7 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     }
     let clam = Clam::open(&folder).ok();
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
-    let ver = if deep.is_some() { ver + "|deep" } else { ver } + "|b1"; // b1: behaviour.yar version, bump on change // cached hits from a lighter scan don't count
+    let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b1"; // b1: behaviour.yar version, bump on change // cached hits from a lighter scan don't count
     Sigs { known, rules, deep, clam, ver }
 }
 

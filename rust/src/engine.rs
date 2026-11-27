@@ -270,7 +270,7 @@ pub fn build_clam_index(cvd_dir: &Path, out: &Path) -> io::Result<usize> {
 pub struct Sigs {
     pub known: Known,
     pub rules: Option<yara_x::Rules>,
-    pub deep: Option<yara_x::Rules>, // ClamAV body/logical rules: ~550 MB, loaded only for manual scans
+    pub deep: Vec<yara_x::Rules>, // ClamAV body/logical rules in parts (~800 MB in all), loaded only for manual scans
     pub clam: Option<Clam>,
     pub ver: String, // cached engine hits are reused only while this matches
 }
@@ -1068,7 +1068,7 @@ pub fn scan_memory(programs: &BTreeMap<PathBuf, Vec<u32>>, sigs: &Sigs, stop: &A
         for _ in 0..4 {
             s.spawn(|| {
                 let mut core = sigs.rules.as_ref().map(yara_scanner);
-                let mut deep = sigs.deep.as_ref().map(yara_scanner);
+                let mut deep: Vec<_> = sigs.deep.iter().map(yara_scanner).collect();
                 loop {
                     let i = next.fetch_add(1, Relaxed);
                     let Some(&(path, pid, signed, jit)) = targets.get(i) else { break };

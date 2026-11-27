@@ -34,7 +34,7 @@ fn tmp() -> Tmp {
 fn sigs(rules: Option<&str>) -> Sigs {
     let mut known = Known::default();
     known.insert(&hex::encode(Sha256::digest(BAD)), "Test-Bad");
-    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: None, clam: None, ver: "v1".into() }
+    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], clam: None, ver: "v1".into() }
 }
 
 /// (kind, name, path relative to `dir`) of every finding, sorted.
@@ -452,11 +452,11 @@ fn real_signatures_and_ram() {
     let dir = store::data_dir();
     let t0 = std::time::Instant::now();
     let meta = if std::env::var("SPINY_NO_UPDATE").is_ok() { serde_json::Value::Null } else { update::update_signatures(&dir).unwrap() };
-    println!("update {:?}: {meta}", t0.elapsed());
+    println!("update {:?} (peak ram {} MB): {meta}", t0.elapsed(), peak_ram_mb());
     let t0 = std::time::Instant::now();
     let s = update::load_sigs(&dir, std::env::var("SPINY_LIGHT").is_err());
     println!("load {:?}: hashes={} rules={}+{} clam={} ver={} | ram {} MB", t0.elapsed(), s.known.len(),
-             s.rules.as_ref().map_or(0, |r| r.iter().len()), s.deep.as_ref().map_or(0, |r| r.iter().len()), s.clam.as_ref().map_or(0, |c| c.len()), s.ver, ram_mb());
+             s.rules.as_ref().map_or(0, |r| r.iter().len()), s.deep.iter().map(|r| r.iter().len()).sum::<usize>(), s.clam.as_ref().map_or(0, |c| c.len()), s.ver, ram_mb());
     let target = std::env::var("SPINY_SCAN").unwrap_or_else(|_| r"C:\Program Files".into());
     let cache_dir = tmp();
     let cache = Cache::open(&cache_dir.join("c.redb")).unwrap();
@@ -467,7 +467,15 @@ fn real_signatures_and_ram() {
     println!("scan {n} files in {:?}, findings={found}, peak ram {peak} MB, end {} MB", t0.elapsed(), ram_mb());
 }
 
+fn peak_ram_mb() -> u64 {
+    ram_mb_of(true)
+}
+
 fn ram_mb() -> u64 {
+    ram_mb_of(false)
+}
+
+fn ram_mb_of(peak: bool) -> u64 {
     #[repr(C)]
     #[derive(Default)]
     struct Pmc { cb: u32, faults: u32, peak_ws: usize, ws: usize, a: usize, b: usize, c: usize, d: usize, pagefile: usize, peak_pagefile: usize }
@@ -478,7 +486,7 @@ fn ram_mb() -> u64 {
     }
     let mut m = Pmc { cb: size_of::<Pmc>() as u32, ..Default::default() };
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
-    (m.pagefile >> 20) as u64 // private bytes
+    ((if peak { m.peak_pagefile } else { m.pagefile }) >> 20) as u64 // private bytes
 }
 
 #[test]
