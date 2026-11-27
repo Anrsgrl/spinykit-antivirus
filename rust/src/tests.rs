@@ -616,3 +616,61 @@ fn encrypted_archives_from_the_internet() {
         t("threat", "Test-Bad", "plain.rar > bad.bin"),
     ]);
 }
+
+/// A hand-built 64-bit PE: (name, characteristics, raw bytes) per section, the entry point in section `ep`,
+/// no imports or resources, then `tail` appended.
+fn tiny_pe(sections: &[(&str, u32, Vec<u8>)], ep: usize, tail: &[u8]) -> Vec<u8> {
+    let mut f = vec![0u8; 0x400];
+    f[..2].copy_from_slice(b"MZ");
+    f[0x3c] = 0x40;
+    f[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let put = |f: &mut Vec<u8>, o: usize, v: &[u8]| f[o..o + v.len()].copy_from_slice(v);
+    put(&mut f, 0x44, &0x8664u16.to_le_bytes());
+    put(&mut f, 0x46, &(sections.len() as u16).to_le_bytes());
+    put(&mut f, 0x54, &240u16.to_le_bytes());
+    let opt = 0x58;
+    put(&mut f, opt, &0x20bu16.to_le_bytes());
+    put(&mut f, opt + 16, &(0x1000 * (ep as u32 + 1)).to_le_bytes());
+    put(&mut f, opt + 108, &16u32.to_le_bytes());
+    for (i, (name, chars, raw)) in sections.iter().enumerate() {
+        let s = opt + 240 + 40 * i;
+        let ptr = f.len() as u32;
+        put(&mut f, s, name.as_bytes());
+        put(&mut f, s + 8, &(raw.len() as u32).to_le_bytes());
+        put(&mut f, s + 12, &(0x1000 * (i as u32 + 1)).to_le_bytes());
+        put(&mut f, s + 16, &(raw.len() as u32).to_le_bytes());
+        put(&mut f, s + 20, &ptr.to_le_bytes());
+        put(&mut f, s + 36, &chars.to_le_bytes());
+        f.extend(raw);
+    }
+    f.extend(tail);
+    f
+}
+
+#[test]
+fn unusual_program_structure_from_the_internet() {
+    let d = tmp();
+    let mut x = 0x2545F4914F6CDD1Du64;
+    let noise: Vec<u8> = (0..8192).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    let code = vec![0xc3u8; 512];
+    let rx = 0x6000_0020; // code, read, execute
+    let samples = [
+        // crypted: random bytes in a nameless writable code section that holds the entry point
+        ("crypted.exe", tiny_pe(&[(".text", rx, code.clone()), ("", rx | 0x8000_0000, noise.clone())], 1, b"")),
+        // a dropper: an ordinary stub with a second program appended
+        ("dropper.exe", tiny_pe(&[(".text", rx, code.clone())], 0, &[&b"MZ\x90\0"[..], &[0; 60], b"This program cannot be run in DOS mode", &[0; 2000]].concat())),
+        // plain small program: no imports and no version info alone stay under the threshold
+        ("plain.exe", tiny_pe(&[(".text", rx, code.clone())], 0, b"")),
+    ];
+    for (name, data) in &samples {
+        let p = d.join(name);
+        std::fs::write(&p, data).unwrap();
+        std::fs::write(format!("{}:Zone.Identifier", p.display()), "[ZoneTransfer]\nZoneId=3\n").unwrap();
+    }
+    let unusual: Vec<(String, String)> = run(&d, &sigs(None), None, &HashSet::new()).into_iter()
+        .filter(|f| f.1.starts_with("Unusual")).map(|f| (f.2, f.1)).collect();
+    assert_eq!(unusual, [
+        ("crypted.exe".into(), "Unusual program structure (score 12: no imports, entry point in the last section, packed or encrypted code, writable code section, odd section names, no version info or manifest)".into()),
+        ("dropper.exe".into(), "Unusual program structure (score 7: no imports, program appended after the end, no version info or manifest)".into()),
+    ]);
+}

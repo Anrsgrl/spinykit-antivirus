@@ -324,8 +324,11 @@ fn yara_names(scanner: &mut Scanners, data: &[u8]) -> Vec<String> {
 
 // --- PE traits ------------------------------------------------------------------
 
-/// (name, raw size, raw bytes, characteristics) of a Windows PE file's sections; empty for anything else.
-fn pe_sections(data: &[u8]) -> Vec<(String, u32, &[u8], u32)> {
+/// (name, raw size, raw bytes, characteristics, virtual address, virtual size) of a PE section.
+type Section<'a> = (String, u32, &'a [u8], u32, u32, u32);
+
+/// A Windows PE file's sections; empty for anything else.
+fn pe_sections(data: &[u8]) -> Vec<Section<'_>> {
     let u16at = |o: usize| data.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32at = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     if !data.starts_with(b"MZ") || data.len() < 0x40 {
@@ -346,7 +349,7 @@ fn pe_sections(data: &[u8]) -> Vec<(String, u32, &[u8], u32)> {
         let (size, ptr) = (u32at(s + 16).unwrap(), u32at(s + 20).unwrap() as usize);
         let raw = data.get(ptr.min(data.len())..(ptr + size as usize).min(data.len())).unwrap_or(&[]);
         let name = String::from_utf8_lossy(&data[s..s + 8]).trim_end_matches('\0').to_string();
-        out.push((name, size, raw, u32at(s + 36).unwrap()));
+        out.push((name, size, raw, u32at(s + 36).unwrap(), u32at(s + 12).unwrap(), u32at(s + 8).unwrap()));
     }
     out
 }
@@ -359,7 +362,7 @@ fn entropy(b: &[u8]) -> f64 {
 }
 
 /// Static traits malware often has. Only reported for unsigned programs that came from the internet.
-fn pe_flags(sections: &[(String, u32, &[u8], u32)]) -> Vec<&'static str> {
+fn pe_flags(sections: &[Section]) -> Vec<&'static str> {
     let mut out = vec![];
     let exec = |c: u32| c & 0x2000_0000 != 0;
     if sections.iter().any(|s| ["UPX0", "UPX1", "UPX2", ".UPX"].contains(&s.0.to_uppercase().as_str())) {
@@ -371,6 +374,133 @@ fn pe_flags(sections: &[(String, u32, &[u8], u32)]) -> Vec<&'static str> {
         out.push("Writable and executable code section");
     }
     out
+}
+
+/// Weak signs of a packed, crypted or hand-built program, with weights. Each alone is common in normal software;
+/// together they are not (see pe_score_noise for the calibration on signed programs).
+fn pe_anomalies(data: &[u8], sections: &[Section]) -> Vec<(u32, &'static str)> {
+    let mut out = vec![];
+    if sections.is_empty() {
+        return out;
+    }
+    let u16at = |o: usize| data.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32at = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64at = |o: usize| data.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let opt = u32at(0x3C).unwrap() as usize + 24;
+    let pe64 = u16at(opt) == Some(0x20b);
+    let ndirs = u32at(opt + if pe64 { 108 } else { 92 }).unwrap_or(0) as usize;
+    let dirs = opt + if pe64 { 112 } else { 96 };
+    let dir = |i: usize| (i < ndirs).then(|| Some((u32at(dirs + 8 * i)?, u32at(dirs + 8 * i + 4)?))).flatten().filter(|d| d.0 != 0);
+    let start = |s: &Section| s.2.as_ptr() as usize - data.as_ptr() as usize;
+    let holder = |r: u32| sections.iter().position(|s| r >= s.4 && r < s.4.saturating_add(s.5.max(s.1)));
+    let rva = |r: u32| holder(r).map(|i| start(&sections[i]) + (r - sections[i].4) as usize).filter(|&o| o < data.len());
+    let exec = |s: &Section| s.3 & 0x2000_0000 != 0;
+    let clr = dir(14).is_some();
+
+    // imports: packers keep only LoadLibrary/GetProcAddress and resolve the rest at run time
+    let (mut n, mut gpa) = (0, false);
+    if let Some(mut d) = dir(1).and_then(|(r, _)| rva(r)) {
+        for _ in 0..512 {
+            let (Some(oft), Some(name), Some(ft)) = (u32at(d), u32at(d + 12), u32at(d + 16)) else { break };
+            if name == 0 {
+                break;
+            }
+            d += 20;
+            let Some(mut t) = rva(if oft != 0 { oft } else { ft }) else { continue };
+            for _ in 0..8192 {
+                let v = if pe64 { u64at(t) } else { u32at(t).map(u64::from) }.unwrap_or(0);
+                if v == 0 {
+                    break;
+                }
+                n += 1;
+                if v >> if pe64 { 63 } else { 31 } == 0 {
+                    gpa |= rva(v as u32 + 2).is_some_and(|p| data[p..].starts_with(b"GetProcAddress\0"));
+                }
+                t += if pe64 { 8 } else { 4 };
+            }
+        }
+    }
+    let ep = u32at(opt + 16).unwrap_or(0);
+    if !clr && ep != 0 {
+        if n == 0 {
+            out.push((3, "no imports"));
+        } else if n <= 8 && gpa {
+            out.push((3, "imports resolved at run time"));
+        } else if n <= 8 {
+            out.push((1, "very few imports"));
+        }
+    }
+    if ep != 0 {
+        match holder(ep) {
+            None => out.push((3, "entry point outside every section")),
+            Some(i) if !exec(&sections[i]) => out.push((2, "entry point in a non-code section")),
+            Some(i) if i + 1 == sections.len() && i > 0 => out.push((2, "entry point in the last section")),
+            Some(i) if sections.iter().position(exec) != Some(i) => out.push((1, "entry point outside the first code section")),
+            _ => {}
+        }
+    }
+    if sections.iter().any(|s| ["UPX0", "UPX1", "UPX2", ".UPX"].contains(&s.0.to_uppercase().as_str())) {
+        out.push((3, "UPX sections"));
+    }
+    if sections.iter().any(|s| exec(s) && s.2.len() > 4096 && entropy(s.2) > 7.2) {
+        out.push((3, "packed or encrypted code"));
+    }
+    if sections.iter().any(|s| exec(s) && s.1 == 0 && s.5 > 64 << 10) {
+        out.push((2, "code section empty on disk"));
+    }
+    if sections.iter().any(|s| exec(s) && s.3 & 0x8000_0000 != 0) {
+        out.push((2, "writable code section"));
+    }
+    if sections.iter().any(|s| s.0.is_empty() || !s.0.bytes().all(|b| b.is_ascii_graphic())) {
+        out.push((1, "odd section names"));
+    }
+    // TLS callbacks run before the entry point (anti-debugging, unpacking)
+    if dir(9).and_then(|(r, _)| rva(r)).and_then(|o| if pe64 { u64at(o + 24) } else { u32at(o + 12).map(u64::from) }).is_some_and(|c| c != 0) {
+        out.push((1, "TLS callbacks"));
+    }
+    // what follows the last section, minus the Authenticode certificate (its directory holds a file offset)
+    let end = sections.iter().map(|s| start(s) + s.2.len()).max().unwrap_or(0).min(data.len());
+    let cert = dir(4).map_or(data.len(), |(o, _)| (o as usize).clamp(end, data.len()));
+    let overlay = &data[end..cert.max(end)];
+    const DOS: &[u8] = b"This program cannot be run in DOS mode";
+    if overlay.len() > 1024 {
+        if overlay.windows(DOS.len()).any(|w| w == DOS) {
+            out.push((3, "program appended after the end"));
+        } else if overlay.len() > 64 << 10 && entropy(&overlay[..overlay.len().min(1 << 20)]) > 7.5 {
+            out.push((1, "encrypted data appended"));
+        }
+    }
+    let rsrc = dir(2).and_then(|(r, _)| holder(r).map(|i| (rva(r), sections[i].2)));
+    let types: Vec<u32> = rsrc.and_then(|(o, _)| o).map(|o| {
+        let count = u16at(o + 12).unwrap_or(0) as usize + u16at(o + 14).unwrap_or(0) as usize;
+        (0..count.min(64)).filter_map(|i| u32at(o + 16 + 8 * i)).collect()
+    }).unwrap_or_default();
+    if !types.contains(&16) && !types.contains(&24) {
+        out.push((1, "no version info or manifest"));
+    }
+    if let Some((_, raw)) = rsrc {
+        if raw.windows(DOS.len()).any(|w| w == DOS) {
+            out.push((2, "program inside its resources"));
+        }
+        if raw.len() > 64 << 10 && entropy(&raw[..raw.len().min(1 << 20)]) > 7.5 {
+            out.push((1, "encrypted resources"));
+        }
+    }
+    if clr && ["ConfusedByAttribute", "ConfuserEx", "Eazfuscator", ".NET Reactor", "SmartAssembly", "Babel"].iter()
+        .any(|m| data.windows(m.len()).any(|w| w == m.as_bytes())) {
+        out.push((3, ".NET obfuscator"));
+    }
+    out
+}
+
+/// Total weight at which a program's structure is reported (calibrated by pe_score_noise).
+const PE_SCORE: u32 = 5;
+
+fn pe_score(data: &[u8], sections: &[Section]) -> Option<String> {
+    let a = pe_anomalies(data, sections);
+    let score: u32 = a.iter().map(|x| x.0).sum();
+    let why: Vec<&str> = a.iter().map(|x| x.1).collect();
+    (score >= PE_SCORE).then(|| format!("Unusual program structure (score {score}: {})", why.join(", ")))
 }
 
 /// Content checks that depend only on the bytes, so they can be cached: YARA, ClamAV PE-section hashes and
@@ -386,6 +516,7 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
         hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
     }
     hits.extend(pe_flags(&sections).into_iter().map(|f| format!("~{f}")));
+    hits.extend(pe_score(data, &sections).map(|f| format!("~{f}")));
     if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
         hits.extend(crate::script::check(data));
     }
@@ -946,5 +1077,31 @@ mod behaviour_tests {
         }
         println!("{n} programs");
         for (k, (c, ex)) in counts { println!("{c:>6} {k}:{ex}") }
+    }
+
+    /// Score spread of the PE anomaly signals on signed system programs; PE_SCORE is picked so < 0.5% reach it.
+    /// Run by hand: cargo test --release pe_score_noise -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pe_score_noise() {
+        let (mut scores, mut reasons, mut n) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new(), 0);
+        for dir in [r"C:\Windows\System32", r"C:\Program Files"] {
+            for e in walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+                let ext = super::ext_of(&e.path().to_string_lossy());
+                if ext != ".exe" && ext != ".dll" { continue }
+                let Ok(data) = std::fs::read(e.path()) else { continue };
+                let a = super::pe_anomalies(&data, &super::pe_sections(&data));
+                n += 1;
+                let s: u32 = a.iter().map(|x| x.0).sum();
+                let c = scores.entry(s).or_insert((0, String::new()));
+                c.0 += 1;
+                if c.0 <= 2 && s >= super::PE_SCORE { c.1 += &format!(" {} {:?}", e.path().display(), a) }
+                for (_, r) in a { *reasons.entry(r).or_insert(0) += 1 }
+            }
+        }
+        let over: u32 = scores.range(super::PE_SCORE..).map(|(_, c)| c.0).sum();
+        println!("{n} programs, {over} at score >= {} ({:.2}%)", super::PE_SCORE, over as f64 * 100.0 / n as f64);
+        for (s, (c, ex)) in scores { println!("score {s:>2}: {c:>6}{ex}") }
+        for (r, c) in reasons { println!("{c:>6} {r}") }
     }
 }
