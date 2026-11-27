@@ -194,7 +194,11 @@ impl App {
     fn update(&self) {
         let _busy = self.busy.lock().unwrap();
         self.sigs(); // wait for the first load
-        let error = update::update_signatures(&data_dir()).err();
+        // in a child process: the update peaks near 2 GB, and that heap would otherwise stay with the background app
+        let error = match child_update() {
+            Some(out) => (!out.is_empty()).then_some(out),
+            None => update::update_signatures(&data_dir()).err(),
+        };
         if error.is_none() {
             *self.sigs.lock().unwrap() = Some(Arc::new(update::load_sigs(&data_dir(), false)));
         }
@@ -517,6 +521,15 @@ fn check_mode() {
     println!("{}", json!(out));
 }
 
+/// `spinykit.exe --update` prints the update's error (nothing on success). None if the child couldn't run.
+fn child_update() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(std::env::current_exe().ok()?).arg("--update").creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() { Some(text) } else { Some(if text.is_empty() { format!("update stopped ({})", out.status) } else { text }) }
+}
+
 /// Runs check_mode in a child process; None if it couldn't (then the caller checks with the light signatures).
 fn deep_check(files: &[(PathBuf, bool)]) -> Option<Vec<(PathBuf, String, Vec<engine::Finding>)>> {
     use std::io::Write as _;
@@ -539,6 +552,10 @@ fn deep_check(files: &[(PathBuf, bool)]) -> Option<Vec<(PathBuf, String, Vec<eng
 fn main() -> wry::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--check") {
         check_mode();
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--update") {
+        if let Err(e) = update::update_signatures(&data_dir()) { println!("{e}") }
         return Ok(());
     }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
