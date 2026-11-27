@@ -528,8 +528,10 @@ fn main() -> wry::Result<()> {
                 let _ = webview.evaluate_script(&code);
             }
             Event::UserEvent(UserEvent::Show) => {
-                window.set_minimized(false);
-                window.set_focus();
+                // never pop over what the user is doing (a film, a game): only flash the taskbar button
+                if !window.is_focused() {
+                    window.request_user_attention(Some(tao::window::UserAttentionType::Informational));
+                }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
             _ => {}
