@@ -971,3 +971,11 @@ fn usb_drive_root() {
     assert!(!sys::new_drives(&mut mask).is_empty()); // C: at least
     assert!(sys::new_drives(&mut mask).is_empty()); // nothing new since
 }
+
+#[test]
+fn only_fixed_disks_are_memory_mapped() {
+    let windows = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("notepad.exe");
+    assert!(!sys::can_vanish(&windows));
+    assert!(sys::can_vanish(Path::new(r"\\server\share\x.exe")));
+    assert!(sys::can_vanish(Path::new(r"\\?\UNC\server\share\x.exe")));
+}

@@ -289,6 +289,17 @@ pub fn new_drives(mask: &mut u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// True for files on drives that can disappear mid-read: removable, network (also UNC paths) and optical.
+pub fn can_vanish(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if s.starts_with(r"\\") || s.to_lowercase().starts_with(r"unc\") {
+        return true;
+    }
+    let root = s.get(..2).filter(|r| r.ends_with(':')).map(|r| format!(r"{r}\"));
+    root.is_some_and(|r| matches!(unsafe { GetDriveTypeW(wide(r).as_ptr()) }, 2 | 4 | 5))
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start with Windows (current user only, HKCU Run key) so real-time watching keeps going after a reboot.
