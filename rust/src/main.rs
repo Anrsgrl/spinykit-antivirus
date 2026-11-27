@@ -347,6 +347,42 @@ impl App {
         }
     }
 
+    /// Process-start protection: once a second, programs that just started are checked like a new file, plus their
+    /// command line; a threat is stopped and, if its program lives in the user's folders, quarantined.
+    /// Listing PIDs costs ~0.1 ms, so idle cost is nil.
+    fn procmon(&self) {
+        let home = engine::dirs_home();
+        let mut known: HashSet<u32> = sys::pids().into_iter().collect(); // already running: the quick scan's job
+        let mut seen = HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now: HashSet<u32> = sys::pids().into_iter().collect();
+            let new: Vec<(u32, PathBuf)> = now.difference(&known).filter_map(|&p| Some((p, sys::image(p)?))).collect();
+            known = now;
+            if new.is_empty() || !self.setting("realtime") {
+                continue;
+            }
+            // a program from the user's folders not seen before gets ClamAV's body rules, as in the file watcher
+            let deep = new.iter().any(|(_, p)| p.starts_with(&home) && !seen.contains_key(p)) && data_dir().join("clam.yrx").exists();
+            let sigs = if deep { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
+            let mut scanner = engine::Scanners::new(&sigs);
+            let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+            for (pid, exe) in new {
+                let (found, stopped) = engine::check_process(pid, &exe, &sigs, &mut scanner, &mut seen, &ignored);
+                if found.is_empty() {
+                    continue;
+                }
+                let program_bad = found.iter().any(|f| !f.name.contains("(command line: "));
+                let moved = stopped && program_bad && exe.starts_with(&home)
+                    && store::quarantine(&exe.to_string_lossy(), &found[0].name, &Self::qdir()).is_ok();
+                let note = if moved { " (process stopped, file quarantined)" } else if stopped { " (process stopped)" } else { "" };
+                let list: Vec<Value> = found.iter().map(|f| json!([f.kind, format!("{}{note}", f.name), f.path])).collect();
+                self.js("realtime", &[json!(list)]);
+                self.send(UserEvent::Show);
+            }
+        }
+    }
+
     /// A decoy was changed, renamed or deleted: name the program that has it open, if it still does.
     fn ransomware(&self, decoy: &std::path::Path) {
         let me = std::process::id();
@@ -396,6 +432,8 @@ fn main() -> wry::Result<()> {
             let sigs = update::load_sigs(&data_dir(), false); // window opens meanwhile
             *app.sigs.lock().unwrap() = Some(Arc::new(sigs));
             app.loaded.notify_all();
+            let procs = app.clone();
+            std::thread::spawn(move || procs.procmon());
             app.watch();
         });
     }

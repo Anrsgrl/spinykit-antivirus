@@ -499,4 +499,34 @@ fn yara_noise() {
     }
     println!("{n} files in {:?}, {} rules matched", t.elapsed(), counts.len());
     for (k, (c, ex)) in counts { println!("{c:>6} {k}: {ex}") }
+
+#[test]
+fn process_start_known_program_is_stopped() {
+    let d = tmp();
+    let exe = d.join("fake.exe");
+    std::fs::copy(std::env::var("SystemRoot").unwrap() + r"\System32\ping.exe", &exe).unwrap();
+    let mut s = sigs(None);
+    s.known.insert(&hex::encode(Sha256::digest(std::fs::read(&exe).unwrap())), "Test-Fake");
+    let mut child = std::process::Command::new(&exe).args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut scanner = engine::Scanners::new(&s);
+    let (found, stopped) = engine::check_process(child.id(), &exe, &s, &mut scanner, &mut Default::default(), &HashSet::new());
+    assert!(stopped);
+    assert_eq!(found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Test-Fake"]);
+    assert_eq!(child.wait().unwrap().code(), Some(1)); // our exit code, not ping's
+}
+
+#[test]
+fn process_start_command_line_is_flagged() {
+    let ps = PathBuf::from(std::env::var("SystemRoot").unwrap() + r"\System32\WindowsPowerShell\v1.0\powershell.exe");
+    // the rule text only sits in a comment, so nothing really runs
+    let mut child = std::process::Command::new(&ps).args(["-NoProfile", "-Command", "Start-Sleep 30 # vssadmin delete shadows /all"])
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    assert!(sys::command_line(child.id()).unwrap().contains("vssadmin delete shadows"));
+    let s = sigs(None);
+    let mut scanner = engine::Scanners::new(&s);
+    let (found, stopped) = engine::check_process(child.id(), &ps, &s, &mut scanner, &mut Default::default(), &HashSet::new());
+    assert!(found[0].name.starts_with("Script: Deletes shadow copies (ransomware) (command line: "), "{found:?}");
+    assert!(stopped);
+    child.wait().unwrap();
 }
