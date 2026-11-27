@@ -271,7 +271,14 @@ impl App {
             if !self.setting("realtime") || ready.is_empty() {
                 continue;
             }
-            let sigs = self.sigs();
+            // a new program, script, archive or document gets ClamAV's body rules too: loaded for this check
+            // (~1 s) and dropped right after, so the background RAM stays low
+            let risky = ready.iter().any(|p| engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), &[]));
+            let sigs = if risky && data_dir().join("clam.yrx").exists() {
+                Arc::new(update::load_sigs(&data_dir(), true))
+            } else {
+                self.sigs()
+            };
             let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
             for p in ready {

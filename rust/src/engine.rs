@@ -41,7 +41,7 @@ pub fn ext_of(name: &str) -> String {
     }
 }
 
-fn wants_yara(ext: &str, data: &[u8]) -> bool {
+pub fn wants_yara(ext: &str, data: &[u8]) -> bool {
     EXEC_EXT.contains(&ext) || OFFICE_X.contains(&ext) || YARA_EXTRA.contains(&ext) || MAGIC.iter().any(|m| data.starts_with(m))
 }
 
@@ -440,7 +440,7 @@ fn tar_exe() -> PathBuf {
 }
 
 /// Runs a command without a console window and kills it after `secs`. None on failure or timeout.
-fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::Output> {
+pub fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::Output> {
     use std::os::windows::process::CommandExt;
     let mut child = cmd.creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;

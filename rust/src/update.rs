@@ -78,9 +78,23 @@ fn cvd_version(path: &Path) -> io::Result<String> {
     String::from_utf8_lossy(&head).split(':').nth(2).map(String::from).ok_or_else(|| io::Error::other("bad CVD header"))
 }
 
+/// Refreshes the ClamAV main/daily databases in <data>/clamav with Cisco's official `cvd` tool (cvdupdate) when
+/// it is installed. shortcut: machines without cvdupdate keep whatever CVDs they have; users need our own
+/// mirror (NEEDS.md #8).
+fn download_clam(dir: &Path) {
+    let cvd = dir.join("clamav");
+    let config = cvd.join("config.json");
+    if !config.exists() {
+        let mut set = Command::new("cvd");
+        set.args(["config", "set", "-c"]).arg(&config).arg("-d").arg(&cvd).arg("-l").arg(cvd.join("logs"));
+        crate::engine::run(&mut set, 30);
+    }
+    // only downloads what changed; ClamAV's servers allow their own tool
+    crate::engine::run(Command::new("cvd").args(["update", "-c"]).arg(&config), 900);
+}
+
 /// Indexes the ClamAV main/daily databases in <data>/clamav into a new folder (the old one may still be mapped
-/// by a running scan). shortcut: does not download them; ClamAV's CDN only serves its official tools, so
-/// updates need our own mirror (NEEDS.md #8). Until then it reuses CVDs fetched by the Python cvdupdate.
+/// by a running scan).
 pub fn update_clam(dir: &Path) -> io::Result<(String, String, usize)> {
     let cvd = dir.join("clamav");
     let version = format!("{}-{}", cvd_version(&cvd.join("main.cvd"))?, cvd_version(&cvd.join("daily.cvd"))?);
@@ -123,6 +137,7 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         return Err(format!("Only {} YARA rules compiled, kept the old ones", rules.iter().len()));
     }
     // ClamAV body/logical signatures: a separate set, loaded only for manual scans (it needs ~550 MB of RAM)
+    download_clam(dir);
     let clam = crate::clamyara::convert(&dir.join("clamav")).map(|(src, ok, total)| {
         let (deep, _) = compile_rules(&src);
         (deep, ok, total)
