@@ -61,13 +61,18 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
     (!h.is_null()).then_some(Handle(h))
 }
 
-/// {executable path: [pids]} of running processes (the ones we're allowed to query).
-pub fn running_programs() -> BTreeMap<PathBuf, Vec<u32>> {
+pub fn pids() -> Vec<u32> {
     let mut pids = vec![0u32; 8192];
     let mut needed = 0u32;
     unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed) };
+    pids.truncate(needed as usize / 4);
+    pids
+}
+
+/// {executable path: [pids]} of running processes (the ones we're allowed to query).
+pub fn running_programs() -> BTreeMap<PathBuf, Vec<u32>> {
     let mut out: BTreeMap<PathBuf, Vec<u32>> = BTreeMap::new();
-    for &pid in &pids[..needed as usize / 4] {
+    for pid in pids() {
         if let Some(p) = image(pid).filter(|p| p.is_file()) {
             out.entry(p).or_default().push(pid);
         }
@@ -82,6 +87,33 @@ pub fn image(pid: u32) -> Option<PathBuf> {
     let mut size = buf.len() as u32;
     (unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut size) } != 0)
         .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..size as usize])))
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(h: HANDLE, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+/// Command line of a running process (ProcessCommandLineInformation, Windows 8.1+; no admin needed for our own user).
+pub fn command_line(pid: u32) -> Option<String> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut buf = vec![0u64; 8192]; // 64 KB: a UNICODE_STRING header followed by the text it points to
+    let mut got = 0u32;
+    if unsafe { NtQueryInformationProcess(h.0, 60, buf.as_mut_ptr() as *mut c_void, (buf.len() * 8) as u32, &mut got) } != 0 {
+        return None;
+    }
+    let len = (buf[0] & 0xffff) as usize / 2;
+    if len == 0 || buf[1] == 0 {
+        return Some(String::new());
+    }
+    let text = unsafe { std::slice::from_raw_parts(buf[1] as *const u16, len) }; // points inside `buf`
+    Some(String::from_utf16_lossy(text))
+}
+
+/// Stops a process and waits up to 2 s for it to exit, so its program file can be moved afterwards.
+pub fn kill(pid: u32) -> bool {
+    let Some(h) = open(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else { return false };
+    unsafe { TerminateProcess(h.0, 1) != 0 && WaitForSingleObject(h.0, 2000) == 0 }
 }
 
 /// Sends the path of every file created, written, renamed or deleted under `root` (Windows change notifications,

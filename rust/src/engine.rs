@@ -625,6 +625,30 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     Ok((entry, found))
 }
 
+/// A process that just started: its program gets the file checks (`seen` keeps the last result per program, so a
+/// browser starting 20 helpers hashes its exe once) and its command line the script rules. Only threats count:
+/// suspicious programs were already reported when they landed on disk. A threat is stopped unless it is us or a
+/// signed program in an admin-only folder. Returns the threats and whether the process was stopped.
+pub fn check_process(pid: u32, exe: &Path, sigs: &Sigs, scanner: &mut Scanners, seen: &mut HashMap<PathBuf, Entry>,
+                     ignored: &HashSet<String>) -> (Vec<Finding>, bool) {
+    let mut found = match check_file(exe, sigs, scanner, seen.remove(exe), false, ignored, 0) {
+        Ok((entry, f)) => {
+            seen.insert(exe.into(), entry);
+            f
+        }
+        Err(_) => vec![],
+    };
+    let shown = exe.to_string_lossy();
+    let cmd = sys::command_line(pid).unwrap_or_default();
+    for h in crate::script::check(cmd.as_bytes()).into_iter().filter(|h| h.starts_with("Script:")) {
+        found.push(finding("threat", format!("{h} (command line: {})", cmd.chars().take(200).collect::<String>()), shown.as_ref()));
+    }
+    found.retain(|f| f.kind == "threat");
+    let us = pid == std::process::id() || std::env::current_exe().is_ok_and(|me| me == exe);
+    let stopped = !found.is_empty() && !us && !(in_protected_dir(&shown) && sys::is_signed(exe)) && sys::kill(pid);
+    (found, stopped)
+}
+
 // --- on-disk cache ----------------------------------------------------------------------
 
 const FILES: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("files");
