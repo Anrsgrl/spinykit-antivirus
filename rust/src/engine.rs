@@ -320,12 +320,33 @@ impl<'r> Scanners<'r> {
 
 fn yara_names(scanner: &mut Scanners, data: &[u8]) -> Vec<String> {
     let mut out = vec![];
-    for s in &mut scanner.0 {
-        if let Ok(r) = s.scan(data) {  // timeout or error: not a detection
+    let n = scanner.0.len();
+    for (i, s) in scanner.0.iter_mut().enumerate() {
+        let set = if i == 0 { "yara: rules" } else if i + 1 == n { "yara: behaviour" } else { "yara: clam body" };
+        if let Ok(r) = timed(set, || s.scan(data)) {  // timeout or error: not a detection
             out.extend(r.matching_rules().map(|m| shown_name(&m)));
         }
     }
     out
+}
+
+/// SPINY_PROFILE set: (stage, total ns, calls) summed over all threads; stages nest (archive > member > yara).
+pub static PROFILE: std::sync::Mutex<Vec<(&'static str, u64, u64)>> = std::sync::Mutex::new(vec![]);
+
+fn timed<T>(stage: &'static str, f: impl FnOnce() -> T) -> T {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("SPINY_PROFILE").is_some()) {
+        return f();
+    }
+    let t = Instant::now();
+    let r = f();
+    let ns = t.elapsed().as_nanos() as u64;
+    let mut p = PROFILE.lock().unwrap();
+    match p.iter_mut().find(|e| e.0 == stage) {
+        Some(e) => { e.1 += ns; e.2 += 1 }
+        None => p.push((stage, ns, 1)),
+    }
+    r
 }
 
 // --- PE traits ------------------------------------------------------------------
@@ -518,23 +539,24 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
         vec![]
     };
     // ClamAV's HTML/mail/text signatures (part of the body rules) match a normalized copy of text files
-    if let Some(s) = &mut scanner.1 && let Some(norm) = crate::clamyara::normalize(data, ext) && let Ok(r) = s.scan(&norm) {
+    if let Some(s) = &mut scanner.1 && let Some(norm) = timed("normalize", || crate::clamyara::normalize(data, ext))
+        && let Ok(r) = timed("yara: normalized text", || s.scan(&norm)) {
         hits.extend(r.matching_rules().map(|m| shown_name(&m)));
     }
     let sections = pe_sections(data);
     if let Some(clam) = &sigs.clam {
-        hits.extend(sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")));
+        hits.extend(timed("clam sections", || sections.iter().filter_map(|s| clam.section(s.1, s.2)).map(|n| format!("ClamAV: {n}")).collect::<Vec<_>>()));
     }
     hits.extend(pe_flags(&sections).into_iter().map(|f| format!("~{f}")));
     // UPX hides the real code from signatures: scan it unpacked too
-    if let Some(inner) = crate::unpack::upx(data, &sections.iter().map(|s| (s.0.as_str(), s.2, s.4)).collect::<Vec<_>>()) {
+    if let Some(inner) = timed("upx unpack", || crate::unpack::upx(data, &sections.iter().map(|s| (s.0.as_str(), s.2, s.4)).collect::<Vec<_>>())) {
         hits.extend(yara_names(scanner, &inner).into_iter().filter(|h| !h.starts_with('~') && !hits.contains(h))
             .map(|h| format!("{h} (inside UPX-packed code)")).collect::<Vec<_>>());
     }
     hits.extend(pe_score(data, &sections).map(|f| format!("~{f}")));
     if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
-        let payloads = crate::script::payloads(data);
-        hits.extend(crate::script::check_with(data, &payloads));
+        let payloads = timed("script payloads", || crate::script::payloads(data));
+        hits.extend(timed("script checks", || crate::script::check_with(data, &payloads)));
         // one YARA pass over all payloads: minified JS has hundreds of strings that merely look like base64
         if !payloads.is_empty() {
             let all = payloads.join(&b"\n"[..]);
@@ -545,7 +567,7 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
     }
     if crate::docs::is_pdf(data) {
         // compressed streams hide scripts and the names of the actions that run them
-        let parts = crate::docs::pdf_parts(data);
+        let parts = timed("pdf streams", || crate::docs::pdf_parts(data));
         let inner = &parts.inflated;
         if !inner.is_empty() {
             let found: Vec<String> = yara_names(scanner, inner).into_iter().filter(|h| !h.starts_with('~')).map(|h| format!("{h} (inside PDF)")).collect();
@@ -554,7 +576,7 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
         }
         hits.extend(crate::docs::check_pdf(data, &parts));
     } else {
-        hits.extend(crate::docs::check(data));
+        hits.extend(timed("docs checks", || crate::docs::check(data)));
     }
     let mut seen = HashSet::new();
     hits.retain(|h| seen.insert(h.clone()));
@@ -596,7 +618,7 @@ fn member_findings(data: &[u8], ext: &str, container: &str, shown: &str, sigs: &
     }
     let mut names: Vec<String> = sigs.clam.as_ref().map(|c| c.lookup(&sha256, &md5)).unwrap_or_default();
     names.extend(engine_hits(data, ext, sigs, scanner).into_iter().filter(|h| !h.starts_with('~')));
-    if let Some(s) = &mut scanner.2 && let Ok(r) = s.scan(data) {
+    if let Some(s) = &mut scanner.2 && let Ok(r) = timed("yara: member rules", || s.scan(data)) {
         let ty = clam_type(container);
         // a rule for ZIP members doesn't fire inside a PDF; one with no type fires in any container
         let fits = |m: &yara_x::Rule| m.metadata().all(|(k, v)| k != "container" || matches!(v, yara_x::MetaValue::String(t) if !ty.is_empty() && t == ty));
@@ -920,7 +942,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
         entry.sha256 = hex::encode(a.finalize());
         entry.sha1 = hex::encode(b.finalize());
         entry.md5 = hex::encode(c.finalize());
-        entry.hits = if data.is_empty() { vec![] } else { engine_hits(data, &ext, sigs, scanner) };
+        entry.hits = if data.is_empty() { vec![] } else { timed("file: content checks", || engine_hits(data, &ext, sigs, scanner)) };
         entry.ver = sigs.ver.clone();
     }
 
@@ -963,13 +985,13 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     if depth < MAX_DEPTH {
         if ARCHIVE_EXT.contains(&ext.as_str()) || OFFICE_X.contains(&ext.as_str()) {
             if let Ok(f) = File::open(path) {
-                found.extend(scan_zip(io::BufReader::new(f), &shown, &ext, sigs, scanner, depth));
+                found.extend(timed("file: archive members", || scan_zip(io::BufReader::new(f), &shown, &ext, sigs, scanner, depth)));
             }
         } else if PACKED_EXT.contains(&ext.as_str()) {
-            found.extend(scan_packed(path, &shown, sigs, scanner, depth));
+            found.extend(timed("file: archive members", || scan_packed(path, &shown, sigs, scanner, depth)));
         } else if (CONTAINERS.contains(&ext.as_str()) || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
             if let Ok(map) = File::open(path).and_then(|f| view(&f, sys::can_vanish(path))) {
-                found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
+                found.extend(timed("file: archive members", || scan_bytes(&map, &ext, &shown, sigs, scanner, depth)));
             }
         }
     }
@@ -1084,7 +1106,7 @@ pub fn scan(paths: impl Iterator<Item = PathBuf> + Send, sigs: &Sigs, cache: Opt
                     let key = p.to_string_lossy().to_string();
                     let cached = cache.and_then(|c| c.get(&key));
                     let in_dl = key.to_lowercase().starts_with(downloads.as_str());
-                    if let Ok(r) = check_file(&p, sigs, &mut scanner, cached, in_dl, ignored, 0) {
+                    if let Ok(r) = timed("file: total", || check_file(&p, sigs, &mut scanner, cached, in_dl, ignored, 0)) {
                         if tx.send((p, key, r)).is_err() {
                             break;
                         }

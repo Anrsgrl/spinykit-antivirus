@@ -170,7 +170,7 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         save("extended.yrx", &seal(ext)?)?;
     }
     // "c2": the converter's version, bump it when clamyara converts more, so the body rules get rebuilt
-    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c9", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
+    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c10", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
     let old_meta = read_json(&dir.join("version.json"));
     let clam = if clam_ver.as_ref().ok().is_some_and(|v| old_meta["clam_body_ver"] == v.as_str()) && has_body_rules(dir) {
         Err(io::Error::other("unchanged")) // same ClamAV databases as last time: keep the compiled parts
@@ -216,7 +216,7 @@ pub fn has_body_rules(dir: &Path) -> bool {
 
 /// Compiles converted ClamAV rules in parts of 70k, one after the other: one big compile needed ~6 GB of RAM, a
 /// part needs a fraction. All parts are written first, then swapped in, so a failure keeps the old set.
-fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
+pub fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
     let imports = "import \"pe\"\n";
     // small sets of their own: HTML/mail/text rules scan only normalized text, Container rules only archive members
     let (lines, mut small): (Vec<&str>, Vec<&str>) = src.lines().filter(|l| l.starts_with("rule ")).partition(|l| l.starts_with("rule clam_"));

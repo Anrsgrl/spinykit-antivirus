@@ -468,7 +468,29 @@ fn autostart_roundtrip() {
 #[test]
 #[ignore]
 fn real_signatures_and_ram() {
-    let dir = store::data_dir();
+    let real = store::data_dir();
+    // SPINY_REBUILD: body rules compiled anew from the ClamAV databases, in a temp copy of the signature files
+    let copy = tmp();
+    let dir = if std::env::var("SPINY_REBUILD").is_ok() {
+        for e in std::fs::read_dir(&real).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if e.path().is_file() && !n.starts_with("body-") && n != "cache.redb" && !n.starts_with("inner-") {
+                std::fs::copy(e.path(), copy.join(&n)).unwrap();
+            } else if n == "clamav" || n.starts_with("clam-") {
+                std::fs::create_dir_all(copy.join(&n)).unwrap();
+                for f in std::fs::read_dir(e.path()).unwrap().flatten().filter(|f| f.path().is_file()) {
+                    std::fs::copy(f.path(), copy.join(&n).join(f.file_name())).unwrap();
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (src, ok, total) = crate::clamyara::convert(&copy.join("clamav")).unwrap();
+        update::save_body_rules(&copy, &src).unwrap();
+        println!("rebuilt {ok} of {total} body rules in {:?}", t0.elapsed());
+        copy.0.clone()
+    } else {
+        real
+    };
     let t0 = std::time::Instant::now();
     let meta = if std::env::var("SPINY_NO_UPDATE").is_ok() { serde_json::Value::Null } else { update::update_signatures(&dir).unwrap() };
     println!("update {:?} (peak ram {} MB): {meta}", t0.elapsed(), peak_ram_mb());
@@ -484,6 +506,12 @@ fn real_signatures_and_ram() {
     engine::scan(engine::walk(vec![target.into()]), &s, Some(&cache), &HashSet::new(), &stop,
         |_, _| { n += 1; if n % 1000 == 0 { peak = peak.max(ram_mb()); } }, |f| { found += 1; println!("  {} {} {}", f.kind, f.name, f.path); });
     println!("scan {n} files in {:?}, findings={found}, peak ram {peak} MB, end {} MB", t0.elapsed(), ram_mb());
+    // SPINY_PROFILE=1: where the time went, summed over all scan threads
+    let mut p = engine::PROFILE.lock().unwrap().clone();
+    p.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (stage, ns, calls) in p {
+        println!("  {stage:<24} {:>9.1} s  {calls:>8} calls", ns as f64 / 1e9);
+    }
 }
 
 fn peak_ram_mb() -> u64 {
@@ -1281,4 +1309,69 @@ fn container_signatures_need_their_container_type() {
         t("threat", "ClamAV: Any.Test-1", "c.pdf > x.bin"),
         t("threat", "ClamAV: Zip.Test-1", "a.zip > x.bin"),
     ]);
+}
+
+/// Cost of each ClamAV body shard on every SPINY_STEP-th scannable file of SPINY_SCAN (Program Files), the slowest
+/// files. Reads only. Run by hand: cargo test --release clam_body_cost -- --ignored --nocapture
+#[test]
+#[ignore]
+fn clam_body_cost() {
+    let s = update::load_sigs(&store::data_dir(), true);
+    let target = std::env::var("SPINY_SCAN").unwrap_or_else(|_| r"C:\Program Files".into());
+    let step = std::env::var("SPINY_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    let files: Vec<(PathBuf, Vec<u8>)> = engine::walk(vec![target.into()]).step_by(step)
+        .filter_map(|p| Some((p.clone(), std::fs::read(&p).ok().filter(|d| d.len() as u64 <= engine::MAX_BYTES)?)))
+        .filter(|(p, d)| engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), d)).collect();
+    println!("{} files, {} MB", files.len(), files.iter().map(|f| f.1.len()).sum::<usize>() >> 20);
+    let mut per_file = vec![std::time::Duration::ZERO; files.len()];
+    for (i, rules) in s.deep.iter().enumerate() {
+        let mut sc = yara_x::Scanner::new(rules);
+        let t0 = std::time::Instant::now();
+        for (k, (_, d)) in files.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let _ = sc.scan(d);
+            per_file[k] += t.elapsed();
+        }
+        println!("body-{i}: {} rules, {:?}", rules.iter().len(), t0.elapsed());
+    }
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(per_file[k]));
+    for &k in order.iter().take(12) {
+        println!("  {:?} {} KB {}", per_file[k], files[k].1.len() >> 10, files[k].0.display());
+    }
+}
+
+/// Which converted ClamAV body rules are slow: the rules of body part SPINY_PART (as save_body_rules splits them)
+/// in blocks of 1000, timed on the files in SPINY_FILES (';'-separated), then the rules of the slowest blocks one by
+/// one. Reads only. Run by hand: cargo test --release clam_rule_bisect -- --ignored --nocapture
+#[test]
+#[ignore]
+fn clam_rule_bisect() {
+    let (src, _, _) = crate::clamyara::convert(&store::data_dir().join("clamav")).unwrap();
+    let lines: Vec<&str> = src.lines().filter(|l| l.starts_with("rule clam_")).collect();
+    if let Ok(out) = std::env::var("SPINY_DUMP") {
+        return std::fs::write(out, lines.join("
+")).unwrap();
+    }
+    let part: usize = std::env::var("SPINY_PART").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let chunk = &lines[(part * 70_000).min(lines.len())..((part + 1) * 70_000).min(lines.len())];
+    let files: Vec<Vec<u8>> = std::env::var("SPINY_FILES").unwrap().split(';').map(|f| std::fs::read(f).unwrap()).collect();
+    let cost = |rules: &[&str]| {
+        let (r, _) = update::compile_rules(&format!("import \"pe\"
+{}", rules.iter().map(|l| format!("{l}
+")).collect::<String>()));
+        let mut sc = yara_x::Scanner::new(&r);
+        let t = std::time::Instant::now();
+        for f in &files { let _ = sc.scan(f); }
+        t.elapsed()
+    };
+    println!("part {part}: {} rules, empty set {:?}", chunk.len(), cost(&[]));
+    let mut blocks: Vec<(std::time::Duration, usize)> = chunk.chunks(1000).enumerate().map(|(i, b)| (cost(b), i)).collect();
+    blocks.sort_by_key(|b| std::cmp::Reverse(b.0));
+    println!("slowest blocks: {:?}", &blocks[..8.min(blocks.len())]);
+    for &(_, i) in blocks.iter().take(3) {
+        let mut each: Vec<(std::time::Duration, &str)> = chunk[i * 1000..((i + 1) * 1000).min(chunk.len())].iter().map(|l| (cost(&[*l]), *l)).collect();
+        each.sort_by_key(|e| std::cmp::Reverse(e.0));
+        for (d, l) in each.iter().take(6) { println!("  {d:?} {}", &l[..l.len().min(400)]); }
+    }
 }
