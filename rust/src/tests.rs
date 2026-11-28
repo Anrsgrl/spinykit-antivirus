@@ -1638,3 +1638,23 @@ fn dll_sideloading_next_to_a_signed_program() {
     let sl: Vec<_> = run(&d, &sigs(None), None, &HashSet::new()).into_iter().filter(|f| f.1.contains("sideloading")).collect();
     assert_eq!(sl, [t("suspicious", "Unsigned copy of a Windows DLL next to a signed program (DLL sideloading)", "app/version.dll")]);
 }
+
+#[test]
+fn office_macro_security_switched_off() {
+    use windows_sys::Win32::System::Registry::*;
+    let root = format!(r"Software\SpinykitTest-macro-{}", std::process::id()); // never the real Office key
+    let base = format!(r"{root}\Office");
+    let set = |key: &str, name: &str, v: u32| unsafe {
+        let mut h = std::ptr::null_mut();
+        RegCreateKeyW(HKEY_CURRENT_USER, sys::wide(key).as_ptr(), &mut h);
+        RegSetValueExW(h, sys::wide(name).as_ptr(), 0, REG_DWORD, &v as *const u32 as *const u8, 4);
+        RegCloseKey(h);
+    };
+    set(&format!(r"{base}\16.0\Word\Security"), "VBAWarnings", 1);
+    set(&format!(r"{base}\16.0\Excel\Security"), "VBAWarnings", 2); // the default: ask
+    set(&format!(r"{base}\16.0\Excel\Security"), "AccessVBOM", 1);
+    let got: Vec<(String, String)> = sys::macro_security_off(&base).into_iter().map(|p| (p.command, p.alarm.unwrap().1.to_string())).collect();
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(&root).as_ptr()) };
+    assert_eq!(got, [("VBAWarnings=1".to_string(), "Office runs all macros without asking".to_string()),
+                     ("AccessVBOM=1".into(), "Programs may rewrite Office macros (VBA project access on)".into())]);
+}

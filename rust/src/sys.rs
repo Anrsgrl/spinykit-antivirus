@@ -694,6 +694,12 @@ pub fn persistence_registry() -> Vec<Persist> {
             add(p.source, p.command, p.alarm);
         }
     }
+    // Office macro security switched off (a macro document does this so the next ones run without a prompt)
+    for base in [r"Software\Microsoft\Office", r"Software\Policies\Microsoft\Office"] {
+        for p in macro_security_off(base) {
+            add(p.source, p.command, p.alarm);
+        }
+    }
     // ClickFix: a fake "verify you are human" page tells the user to paste a command into Win+R; Windows keeps it
     let mru = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
     for n in reg_names(false, mru).into_iter().filter(|n| n != "MRUList") {
@@ -730,6 +736,24 @@ pub fn sideloaded_extensions(profile: &str, prefs: &serde_json::Value, bad: &std
         let path = e["path"].as_str().unwrap_or_default().to_string();
         Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: path, alarm: Some((kind, why)) })
     }).collect()
+}
+
+/// Office 2010+ apps under `base` (an HKCU path; tests use a throwaway one) set to run every macro or to let
+/// programs rewrite macros.
+pub fn macro_security_off(base: &str) -> Vec<Persist> {
+    let mut out = vec![];
+    for ver in ["14.0", "15.0", "16.0"] {
+        for app in ["Word", "Excel", "PowerPoint", "Access"] {
+            let key = format!(r"{base}\{ver}\{app}\Security");
+            for (value, why) in [("VBAWarnings", "Office runs all macros without asking"),
+                                 ("AccessVBOM", "Programs may rewrite Office macros (VBA project access on)")] {
+                if reg_dword(false, &key, value) == Some(1) {
+                    out.push(Persist { source: format!(r"HKCU\{key}"), command: format!("{value}=1"), alarm: Some(("suspicious", why)) });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Add-ons in a Firefox profile's extensions.json that are on the known-bad list.
