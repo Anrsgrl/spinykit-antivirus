@@ -186,6 +186,7 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         meta = json!({});
     }
     meta["updated"] = json!(now());
+    meta["files"] = Value::Object(sig_file_hashes(dir)); // load_sigs compares, so a changed rule file is noticed
     meta["rules"] = release["tag_name"].clone();
     meta["hashes"] = json!(hashes.len());
     meta["rules_skipped"] = json!(skipped);
@@ -270,11 +271,36 @@ fn unseal(mut b: Vec<u8>) -> Vec<u8> {
 }
 
 /// `deep` also loads the ClamAV body/logical rules (manual scans only).
+/// SHA-256 of every signature file we wrote: hashes.txt and the compiled rules.
+pub fn sig_file_hashes(dir: &Path) -> serde_json::Map<String, Value> {
+    use sha2::Digest;
+    let mut out = serde_json::Map::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = f.file_name().to_string_lossy().to_string();
+        if (n == "hashes.txt" || n.ends_with(".yrx")) && let Ok(b) = std::fs::read(f.path()) {
+            out.insert(n, json!(hex::encode(sha2::Sha256::digest(&b))));
+        }
+    }
+    out
+}
+
 pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
+    use sha2::Digest;
     // ClamAV's body rules need ~800 MB; on a PC short of memory scan with the rest instead of pushing it into swap
     let deep = deep && crate::sys::free_ram_mb() >= 1500;
-    let known = Known::parse(&std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_else(|_| BUNDLED_HASHES.into()));
-    let load = |name: &str| match std::fs::read(dir.join(name)).map(|b| yara_x::Rules::deserialize(&unseal(b))) {
+    let meta = read_json(&dir.join("version.json"));
+    // files the last update recorded: missing or different ones mean something changed them (malware blinding us)
+    let want = meta["files"].as_object().cloned().unwrap_or_default();
+    let changed = std::cell::RefCell::new(want.keys().filter(|n| !dir.join(n.as_str()).exists()).cloned().collect::<Vec<_>>());
+    let check = |name: &str, b: &[u8]| {
+        if want.get(name).and_then(Value::as_str).is_some_and(|h| h != hex::encode(sha2::Sha256::digest(b))) {
+            changed.borrow_mut().push(name.to_string());
+        }
+    };
+    let hashes = std::fs::read(dir.join("hashes.txt")).ok();
+    if let Some(b) = &hashes { check("hashes.txt", b) }
+    let known = Known::parse(&hashes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|| BUNDLED_HASHES.into()));
+    let load = |name: &str| match std::fs::read(dir.join(name)).inspect(|b| check(name, b)).map(|b| yara_x::Rules::deserialize(&unseal(b))) {
         Ok(Ok(r)) => Some(r),
         Ok(Err(e)) => { eprintln!("{name}: {e}"); None }
         Err(e) => { eprintln!("{name}: {e}"); None }
@@ -282,7 +308,6 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     // manual scans: YARA Forge extended (a superset of core) when it was downloaded
     let rules = if deep && dir.join("extended.yrx").exists() { load("extended.yrx") } else { load("rules.yrx") };
     let deep: Vec<yara_x::Rules> = if deep { (0..).map_while(|i| dir.join(format!("body-{i}.yrx")).exists().then(|| load(&format!("body-{i}.yrx")))).flatten().collect() } else { vec![] };
-    let meta = read_json(&dir.join("version.json"));
     let folder = dir.join(meta["clam_dir"].as_str().unwrap_or("-"));
     for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = old.file_name().to_string_lossy().to_string();
@@ -294,7 +319,8 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
     let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b3"; // b3: behaviour.yar + normalized-text rules version, bump on change // cached hits from a lighter scan don't count
     let (norm, member) = if deep.is_empty() { (None, None) } else { (load("text.yrx"), load("member.yrx")) };
-    Sigs { known, rules, deep, norm, member, clam, ver }
+    let changed = changed.into_inner();
+    Sigs { known, rules, deep, norm, member, clam, ver, changed }
 }
 
 /// Asks CIRCL hashlookup about SHA-1 hashes (only hashes are sent). Returns {sha1: source that flags it}.
