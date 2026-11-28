@@ -468,7 +468,8 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
         for entry in tar.entries()? {
             let mut entry = entry?;
             let kind = entry.path()?.to_string_lossy().rsplit('.').next().unwrap_or("").to_string();
-            if !["ndb", "ldb", "ign2"].contains(&kind.as_str()) { continue }
+            // .ndu/.ldu: PUA signatures (adware, cracks, hack tools), same formats; their "PUA." names make them suspicious
+            if !["ndb", "ldb", "ndu", "ldu", "ign2"].contains(&kind.as_str()) { continue }
             let mut raw = vec![];
             entry.read_to_end(&mut raw)?;
             if kind == "ign2" {
@@ -478,7 +479,7 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
             }
             for line in String::from_utf8_lossy(&raw).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
                 total += 1;
-                let rule = if kind == "ndb" { ndb_rule(line.trim(), total) } else { ldb_rule(line.trim(), total) };
+                let rule = if kind == "ndb" || kind == "ndu" { ndb_rule(line.trim(), total) } else { ldb_rule(line.trim(), total) };
                 if let Some(r) = rule {
                     rules.push((line.split([':', ';']).next().unwrap_or("").to_string(), r));
                 }
