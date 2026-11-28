@@ -635,9 +635,17 @@ fn member_findings(data: &[u8], ext: &str, container: &str, shown: &str, sigs: &
         let fits = |m: &yara_x::Rule| m.metadata().all(|(k, v)| k != "container" || matches!(v, yara_x::MetaValue::String(t) if !ty.is_empty() && t == ty));
         names.extend(r.matching_rules().filter(fits).map(|m| shown_name(&m)));
     }
+    // packages inside an archive (an Electron node_modules.asar) get the same allowance as on disk
+    let l = shown.to_lowercase().replace('/', "\\");
+    let package = in_package_dir(&l) || l.contains("node_modules.asar >") || l.contains("\\node_modules\\");
     for n in names {
+        // rules that describe the installer's own parts (NSIS plugins) say nothing about an NSIS installer
+        if container == ".nsis" && n.to_lowercase().contains("nsis") || package && n.starts_with("Suspicious script") {
+            continue;
+        }
         let shown_name = if n.contains(": ") { n.clone() } else { format!("ClamAV: {n}") };
-        found.push(finding(clam_kind(&n), shown_name, shown));
+        let kind = if package && n.starts_with("Script:") { "suspicious" } else { clam_kind(&n) };
+        found.push(finding(kind, shown_name, shown));
     }
     found
 }

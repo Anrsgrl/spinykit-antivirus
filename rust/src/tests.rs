@@ -1428,6 +1428,8 @@ fn payloads_inside_programs_are_scanned() {
     // clean ones: an ordinary PyInstaller tool and an Electron app
     std::fs::write(d.join("tool.exe"), pyinstaller_exe(b"print('hello')", &[("json.decoder", b"import re")])).unwrap();
     std::fs::write(d.join("clean.asar"), asar_file(&[("index.js", b"const { app } = require('electron'); app.whenReady()")])).unwrap();
+    // an npm package's elevation helper (VS Code's sudo-prompt) inside an Electron app's node_modules archive
+    std::fs::write(d.join("node_modules.asar"), asar_file(&[("sudo-prompt/index.js", b"powershell -WindowStyle Hidden -Command Start-Process")])).unwrap();
     let rule = r#"rule Test_Marker { strings: $a = "SPINY_TEST_MARKER_42" condition: $a }"#;
     assert_eq!(run(&d, &sigs(Some(rule)), None, &HashSet::new()), [
         t("threat", "Script: Downloads and runs code", "py.exe > main.pyc"),
