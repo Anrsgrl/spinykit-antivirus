@@ -145,6 +145,30 @@ pub fn normalize(data: &[u8], ext: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A ClamAV PCRE subsig as a YARA regex; None for flags YARA lacks, or a regex with no literal run of 4+
+/// characters (it would slow every scan down). Syntax YARA-X can't take fails at compile and is dropped there.
+fn pcre(re: &str, flags: &str) -> Option<String> {
+    let mut mods = String::new();
+    for f in flags.chars() {
+        match f {
+            'i' | 's' => mods.push(f),
+            'g' | 'r' | 'e' => {} // ClamAV's matching modes, no effect on what matches
+            _ => return None,
+        }
+    }
+    let (mut out, mut run, mut best, mut esc, mut class) = (String::new(), 0, 0, false, false);
+    for c in re.chars() {
+        let literal = !esc && !class && (c.is_ascii_alphanumeric() || " _-=:,<>\"'@%&#!~;".contains(c));
+        if c == '/' && !esc { out.push('\\') } // the delimiter inside the regex
+        out.push(c);
+        if literal { run += 1; best = best.max(run) } else { run = 0 }
+        // inside [...] classes and {n,m} counts nothing is a literal
+        if !esc && (c == '[' || c == '{') { class = true } else if !esc && (c == ']' || c == '}') { class = false }
+        esc = !esc && c == '\\';
+    }
+    (best >= 4).then(|| format!("/{out}/{mods}"))
+}
+
 fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -273,8 +297,16 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     }
     let mut strings = String::new();
     let mut positions = vec![];
+    let mut triggers = vec![];
     for (k, sub) in subs.iter().enumerate() {
-        if sub.contains('/') { return None } // PCRE
+        // PCRE subsig: Trigger/regex/flags, true when the regex matches and the trigger expression holds
+        if let Some((trigger, rest)) = sub.split_once('/') {
+            let (re, flags) = rest.rsplit_once('/')?;
+            if trigger.contains(':') { return None } // a regex at an offset: not tracked
+            strings.push_str(&format!("$s{k} = {} ", pcre(re, flags)?));
+            triggers.push(format!("(not $s{k} or ({}))", expr(trigger, subs.len())?));
+            continue;
+        }
         let (sub, mods) = sub.split_once("::").unwrap_or((sub, ""));
         let (off, hex) = match sub.rsplit_once(':') { Some((o, h)) => (o, h), None => ("*", sub) };
         let min = if off == "*" { 3 } else { 2 }; // other subsigs and the logic narrow it down further
@@ -293,6 +325,9 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
         // anchored subsigs must match at their offset; ClamAV counts them only there
         logic = format!("({logic}) and {}", positions.join(" and "));
     }
+    // shortcut: a regex whose trigger fails here fails the whole rule (ClamAV only drops that subsig): fewer
+    // matches, never more
+    for t in triggers { logic = format!("({logic}) and {t}") }
     conds.push(format!("({logic})"));
     let kind = if norm { "norm" } else if member { "member" } else { "clam" };
     Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
@@ -334,6 +369,19 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcre_subsigs() {
+        let rule = ldb_rule(r"Win.Test-1;Engine:81-255,Target:0;0&1;446f776e6c6f6164537472696e67;0/DownloadString.{0,20}power\/cat\.ps1/i", 1).unwrap();
+        let rules = yara_x::compile(rule.as_str()).unwrap();
+        let hits = |d: &[u8]| yara_x::Scanner::new(&rules).scan(d).unwrap().matching_rules().count();
+        assert_eq!(hits(b"(New-Object Net.WebClient).DownloadString('http://x/POWER/CAT.PS1')"), 1);
+        assert_eq!(hits(b"(New-Object Net.WebClient).DownloadString('http://x/other.ps1')"), 0);
+        assert_eq!(hits(b"downloadstring('http://x/power/cat.ps1')"), 0); // trigger subsig is case-sensitive
+        assert!(pcre(r"[a-z]{5,30}\s=\s\d+", "").is_none()); // no solid literal: would slow every scan
+        assert!(pcre("abcdef", "x").is_none());
+        assert!(ldb_rule("Win.Test-2;Target:0;0&1;41414141;0:0/abcdef/", 2).is_none()); // regex at an offset
+    }
 
     #[test]
     fn text_signatures_match_the_normalized_copy() {
