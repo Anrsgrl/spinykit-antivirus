@@ -469,9 +469,15 @@ fn autostart_roundtrip() {
 #[ignore]
 fn real_signatures_and_ram() {
     let real = store::data_dir();
-    // SPINY_REBUILD: body rules compiled anew from the ClamAV databases, in a temp copy of the signature files
-    let copy = tmp();
-    let dir = if std::env::var("SPINY_REBUILD").is_ok() {
+    // SPINY_REBUILD=<empty folder>: body rules compiled anew from the ClamAV databases in a copy of the signature
+    // files there; a later run with the same folder reuses them, so two builds compare on the same rules
+    let copy = Tmp(std::env::var("SPINY_REBUILD").map(PathBuf::from).unwrap_or_else(|_| tmp().0.clone()));
+    let dir = if std::env::var("SPINY_REBUILD").is_ok() && copy.join("body-0.yrx").exists() {
+        let keep = copy.0.clone();
+        std::mem::forget(copy); // not deleted: the next run reuses it
+        keep
+    } else if std::env::var("SPINY_REBUILD").is_ok() {
+        std::fs::create_dir_all(&copy.0).unwrap();
         for e in std::fs::read_dir(&real).unwrap().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             if e.path().is_file() && !n.starts_with("body-") && n != "cache.redb" && !n.starts_with("inner-") {
@@ -487,7 +493,9 @@ fn real_signatures_and_ram() {
         let (src, ok, total) = crate::clamyara::convert(&copy.join("clamav")).unwrap();
         update::save_body_rules(&copy, &src).unwrap();
         println!("rebuilt {ok} of {total} body rules in {:?}", t0.elapsed());
-        copy.0.clone()
+        let keep = copy.0.clone();
+        std::mem::forget(copy);
+        keep
     } else {
         real
     };
@@ -1324,15 +1332,24 @@ fn clam_body_cost() {
         .filter(|(p, d)| engine::wants_yara(&engine::ext_of(&p.to_string_lossy()), d)).collect();
     println!("{} files, {} MB", files.len(), files.iter().map(|f| f.1.len()).sum::<usize>() >> 20);
     let mut per_file = vec![std::time::Duration::ZERO; files.len()];
-    for (i, rules) in s.deep.iter().enumerate() {
-        let mut sc = yara_x::Scanner::new(rules);
-        let t0 = std::time::Instant::now();
-        for (k, (_, d)) in files.iter().enumerate() {
-            let t = std::time::Instant::now();
-            let _ = sc.scan(d);
-            per_file[k] += t.elapsed();
+    // each set as the scan uses it, then with yara-x's fast scan; both must match the same rules on every file
+    let sets: Vec<(String, &yara_x::Rules)> = s.rules.iter().map(|r| ("rules".to_string(), r))
+        .chain(s.deep.iter().enumerate().map(|(i, r)| (format!("body-{i}"), r))).collect();
+    for (name, rules) in sets {
+        let mut times = vec![];
+        let mut seen: Vec<Vec<String>> = vec![];
+        for fast in [false, true] {
+            let mut sc = yara_x::Scanner::new(rules);
+            sc.fast_scan(fast);
+            let t0 = std::time::Instant::now();
+            for (k, (_, d)) in files.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let hits: Vec<String> = sc.scan(d).map(|r| r.matching_rules().map(|m| m.identifier().to_string()).collect()).unwrap_or_default();
+                if !fast { per_file[k] += t.elapsed(); seen.push(hits) } else { assert_eq!(seen[k], hits, "{name} {}", files[k].0.display()) }
+            }
+            times.push(t0.elapsed());
         }
-        println!("body-{i}: {} rules, {:?}", rules.iter().len(), t0.elapsed());
+        println!("{name}: {} rules, {:?}, fast scan {:?}", rules.iter().len(), times[0], times[1]);
     }
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(per_file[k]));

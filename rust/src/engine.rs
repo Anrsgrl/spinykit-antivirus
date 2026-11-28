@@ -282,6 +282,9 @@ pub struct Sigs {
 fn yara_scanner(rules: &yara_x::Rules) -> yara_x::Scanner<'_> {
     let mut s = yara_x::Scanner::new(rules);
     s.set_timeout(Duration::from_secs(10));
+    // a string only tested for being there stops at its first match; which rules match stays the same (we never
+    // read match offsets). ClamAV rules with a common string match it thousands of times per big program.
+    s.fast_scan(true);
     s
 }
 
