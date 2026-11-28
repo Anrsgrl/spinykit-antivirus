@@ -119,7 +119,37 @@ pub fn kill(pid: u32) -> bool {
 
 /// Sends the path of every file created, written, renamed or deleted under `root` (Windows change notifications,
 /// no polling) from a thread of its own, until the folder goes away or `tx` is dropped.
-pub fn watch(root: PathBuf, subtree: bool, tx: crossbeam_channel::Sender<PathBuf>) {
+/// Folder watchers that can be started again: `revive` restarts each one whose thread ended while its folder
+/// exists again, and returns those folders.
+pub struct Watchers {
+    tx: crossbeam_channel::Sender<PathBuf>,
+    list: Vec<(PathBuf, bool, std::thread::JoinHandle<()>)>,
+}
+
+impl Watchers {
+    pub fn new(tx: crossbeam_channel::Sender<PathBuf>) -> Self {
+        Watchers { tx, list: vec![] }
+    }
+
+    pub fn add(&mut self, root: PathBuf, subtree: bool) {
+        let h = watch(root.clone(), subtree, self.tx.clone());
+        self.list.push((root, subtree, h));
+    }
+
+    pub fn revive(&mut self) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for (root, subtree, h) in &mut self.list {
+            if h.is_finished() && root.is_dir() {
+                *h = watch(root.clone(), *subtree, self.tx.clone());
+                out.push(root.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Its thread ends when the folder can't be watched any more (deleted, handle gone bad): the caller restarts it.
+pub fn watch(root: PathBuf, subtree: bool, tx: crossbeam_channel::Sender<PathBuf>) -> std::thread::JoinHandle<()> {
     use windows_sys::Win32::Storage::FileSystem::*;
     std::thread::spawn(move || {
         let h = unsafe {
@@ -155,7 +185,7 @@ pub fn watch(root: PathBuf, subtree: bool, tx: crossbeam_channel::Sender<PathBuf
                 off += info.NextEntryOffset as usize;
             }
         }
-    });
+    })
 }
 
 /// Processes that have `path` open right now (Restart Manager), with their executable when we may see it.
@@ -310,26 +340,44 @@ pub fn can_vanish(path: &Path) -> bool {
     root.is_some_and(|r| matches!(unsafe { GetDriveTypeW(wide(r).as_ptr()) }, 2 | 4 | 5))
 }
 
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start with Windows (current user only, HKCU Run key) so real-time watching keeps going after a reboot.
 pub fn set_autostart(on: bool, name: &str) {
+    set_autostart_in(RUN_KEY, on, name)
+}
+
+pub fn get_autostart(name: &str) -> bool {
+    get_autostart_in(RUN_KEY, name)
+}
+
+/// Puts our autostart entry back if something removed it; true when it had to. `key` is the Run key (tests use
+/// a throwaway one).
+pub fn ensure_autostart(key: &str, name: &str) -> bool {
+    let gone = !get_autostart_in(key, name);
+    if gone {
+        set_autostart_in(key, true, name);
+    }
+    gone
+}
+
+pub fn set_autostart_in(key: &str, on: bool, name: &str) {
     let exe = std::env::current_exe().unwrap_or_default();
     let cmd = wide(format!("\"{}\" --minimized", exe.display()));
     unsafe {
         if on {
-            RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(name).as_ptr(), REG_SZ,
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ,
                             cmd.as_ptr() as *const c_void, (cmd.len() * 2) as u32);
         } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(name).as_ptr());
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr());
         }
     }
 }
 
-pub fn get_autostart(name: &str) -> bool {
+pub fn get_autostart_in(key: &str, name: &str) -> bool {
     let mut size = 0u32;
     let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ,
+        RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ,
                      std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
     };
     r == 0 && size > 2

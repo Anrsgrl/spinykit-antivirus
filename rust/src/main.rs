@@ -124,7 +124,7 @@ impl App {
             "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
             "deep": if update::has_body_rules(&data_dir()) { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
-            "release": meta["rules"], "updated": updated, "stale": (now() - updated > 86400.0 || sigs.rules.is_none()) && std::env::var_os("SPINY_NO_UPDATE").is_none(), // env: UI tests
+            "release": meta["rules"], "updated": updated, "stale": (now() - updated > 86400.0 || sigs.rules.is_none() || !sigs.changed.is_empty()) && std::env::var_os("SPINY_NO_UPDATE").is_none(), // env: UI tests
             "abuse_key": s["abuse_key"].as_str().is_some_and(|k| !k.is_empty()), // only whether one is set // no rules (deleted, quarantined): fetch again
             "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
             "windows": true,
@@ -143,7 +143,11 @@ impl App {
             "set_option" => {
                 let on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
                 match arg(0).as_str() {
-                    "autostart" => sys::set_autostart(on, "Spinykit"),
+                    "autostart" => {
+                        sys::set_autostart(on, "Spinykit");
+                        self.settings.lock().unwrap()["autostart"] = json!(on); // what the user wants, so a removal is undone
+                        self.save();
+                    }
                     n @ ("cloud" | "realtime" | "daily" | "usb" | "weekly") => {
                         self.settings.lock().unwrap()[n] = json!(on);
                         self.save();
@@ -292,7 +296,8 @@ impl App {
         }
         drop(cache);
         let hosts = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\drivers\etc\hosts");
-        let tamper = if what == "quick" { engine::tamper_findings(&hosts, "", "Root") } else { vec![] };
+        let mut tamper = if what == "quick" { engine::tamper_findings(&hosts, "", "Root") } else { vec![] };
+        tamper.extend(sig_findings(&sigs));
         let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter()
             .chain(engine::persistence_findings(&persist, &ignored)).chain(tamper);
         for f in autostart_found {
@@ -350,17 +355,18 @@ impl App {
         let roots: Vec<PathBuf> = full.iter().chain(&extra).filter(|d| d.is_dir()).cloned().collect();
         let lroots: Vec<PathBuf> = roots.iter().map(|d| low(d)).collect();
         let (tx, rx) = crossbeam_channel::unbounded();
+        let mut watchers = sys::Watchers::new(tx.clone());
         for r in &roots {
             // each root gets its own watcher even inside another: a watch on %LOCALAPPDATA% misses changes in Temp.
             // The duplicate events this gives for Startup collapse in `pending`.
-            sys::watch(r.clone(), true, tx.clone());
+            watchers.add(r.clone(), true);
         }
         let bait = store::decoy_bytes();
         let decoy_dirs = decoy_dirs();
         let decoys = store::place_decoys(&decoy_dirs, &bait);
         for d in &decoy_dirs {
             if d.is_dir() && !lroots.contains(&low(d)) {
-                sys::watch(d.clone(), false, tx.clone()); // Documents: only its top level, where the decoy is
+                watchers.add(d.clone(), false); // Documents: only its top level, where the decoy is
             }
         }
         let full: Vec<PathBuf> = full.iter().map(|d| low(d)).collect();
@@ -368,8 +374,17 @@ impl App {
         let skip = [low(&data_dir())]; // our own cache, quarantine and WebView2 profile
         let (mut pending, mut alarmed, mut repair) = (store::Pending::new(), HashMap::<PathBuf, Instant>::new(), false);
         let mut next = Instant::now();
+        let mut revive = Instant::now() + Duration::from_secs(30);
         loop {
-            let got = if pending.is_empty() && !repair { rx.recv().ok() } else { rx.recv_deadline(next).ok() };
+            // a folder watcher whose thread ended (folder deleted and made again, handle gone bad) starts over
+            if Instant::now() >= revive {
+                for r in watchers.revive() {
+                    log_event(&format!("folder watcher for {} stopped; restarted", r.display()));
+                }
+                revive = Instant::now() + Duration::from_secs(30);
+            }
+            let wake = if pending.is_empty() && !repair { revive } else { next.min(revive) };
+            let got = rx.recv_deadline(wake).ok();
             if let Some(p) = got {
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
                 if let Some(p) = decoys.iter().find(|d| low(d) == low(&p)).cloned() {
@@ -539,6 +554,27 @@ impl App {
 
 /// Temp/AppData files worth a check. Caches are full of extensionless, .dat, .bin and .tmp files that only matter
 /// once renamed to something runnable, and the rename is reported too.
+/// Signature files that differ from what the last update wrote: something changed or removed them. The path
+/// names the file but isn't one, so Quarantine can't take our own rules away.
+fn sig_findings(sigs: &Sigs) -> Vec<engine::Finding> {
+    sigs.changed.iter().map(|n| engine::Finding {
+        kind: "suspicious", name: "Spinykit signature files were changed".into(),
+        path: format!("{} (signature file)", data_dir().join(n).display()),
+    }).collect()
+}
+
+/// One line in events.log in our data folder (kept under 1 MB): what self-protection did while nobody watched.
+fn log_event(msg: &str) {
+    let path = data_dir().join("events.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{:.0} {msg}", now());
+    }
+}
+
 fn risky(ext: &str) -> bool {
     engine::wants_yara(ext, &[]) && !matches!(ext, "" | ".tmp" | ".dat" | ".bin")
 }
@@ -607,6 +643,9 @@ fn main() -> wry::Result<()> {
     if let Value::Object(saved) = read_json(&data_dir().join("settings.json")) {
         settings.as_object_mut().unwrap().extend(saved);
     }
+    if settings.get("autostart").is_none() {
+        settings["autostart"] = json!(sys::get_autostart("Spinykit")); // from before the wish was saved
+    }
     let app = Arc::new(App {
         sigs: Mutex::new(None), loaded: Condvar::new(), busy: Mutex::new(()), stop: AtomicBool::new(false),
         settings: Mutex::new(settings), notes: Mutex::new(()), proxy: Mutex::new(event_loop.create_proxy()),
@@ -616,13 +655,34 @@ fn main() -> wry::Result<()> {
         let app = app.clone();
         std::thread::spawn(move || {
             let sigs = update::load_sigs(&data_dir(), false); // window opens meanwhile
+            let changed = sig_findings(&sigs);
             *app.sigs.lock().unwrap() = Some(Arc::new(sigs));
             app.loaded.notify_all();
+            if !changed.is_empty() {
+                log_event(&format!("signature files changed: {}", changed.len()));
+                app.alert(changed.iter().map(|f| json!([f.kind, f.name, f.path])).collect(), None);
+            }
             let procs = app.clone();
             std::thread::spawn(move || procs.procmon());
             let drives = app.clone();
             std::thread::spawn(move || drives.drives());
-            app.watch();
+            let guard = app.clone();
+            std::thread::spawn(move || loop {
+                // the user's "start with Windows": malware removes it so the next boot comes up unprotected
+                if guard.setting("autostart") && sys::ensure_autostart(sys::RUN_KEY, "Spinykit") {
+                    log_event("autostart entry was removed; restored");
+                    guard.alert(vec![json!(["suspicious", "Spinykit's start-with-Windows entry was removed (put back)",
+                                            format!(r"HKCU\{}\Spinykit", sys::RUN_KEY)])], None);
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            // real-time protection must not stay off because its thread died: start it again
+            loop {
+                let a = app.clone();
+                let r = std::thread::spawn(move || a.watch()).join();
+                log_event(&format!("real-time watcher stopped ({}); restarting", if r.is_err() { "panic" } else { "returned" }));
+                std::thread::sleep(Duration::from_secs(5));
+            }
         });
     }
 

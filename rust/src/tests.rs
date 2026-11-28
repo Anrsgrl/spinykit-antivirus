@@ -34,7 +34,7 @@ fn tmp() -> Tmp {
 fn sigs(rules: Option<&str>) -> Sigs {
     let mut known = Known::default();
     known.insert(&hex::encode(Sha256::digest(BAD)), "Test-Bad");
-    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], norm: None, member: None, clam: None, ver: "v1".into() }
+    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], norm: None, member: None, clam: None, ver: "v1".into(), changed: vec![] }
 }
 
 /// (kind, name, path relative to `dir`) of every finding, sorted.
@@ -214,6 +214,89 @@ fn settle_waits_until_stable() {
     assert!(store::settle(&mut pending).is_empty()); // still growing
     assert_eq!(store::settle(&mut pending), [f]);
     assert!(pending.is_empty()); // handed out once
+}
+
+#[test]
+fn changed_signature_files_are_noticed() {
+    let d = tmp();
+    std::fs::write(d.join("hashes.txt"), format!("{}\n", hex::encode(Sha256::digest(BAD)))).unwrap();
+    let rules = yara_x::compile("rule t { condition: true }").unwrap();
+    std::fs::write(d.join("rules.yrx"), update::seal(&rules).unwrap()).unwrap();
+    // an install from before the hashes were recorded: nothing to compare with
+    assert!(update::load_sigs(&d, false).changed.is_empty());
+    store::write_json(&d.join("version.json"), &serde_json::json!({"files": update::sig_file_hashes(&d)})).unwrap();
+    assert!(update::load_sigs(&d, false).changed.is_empty());
+    std::fs::OpenOptions::new().append(true).open(d.join("rules.yrx")).unwrap().write_all(b"x").unwrap();
+    std::fs::remove_file(d.join("hashes.txt")).unwrap();
+    assert_eq!(update::load_sigs(&d, false).changed, ["hashes.txt", "rules.yrx"]);
+}
+
+#[test]
+fn removed_autostart_entry_is_put_back() {
+    use windows_sys::Win32::System::Registry::*;
+    let key = format!(r"Software\SpinykitTest-{}\Run", std::process::id()); // never the real Run key
+    assert!(sys::ensure_autostart(&key, "Spinykit")); // missing: written
+    assert!(sys::get_autostart_in(&key, "Spinykit"));
+    assert!(!sys::ensure_autostart(&key, "Spinykit")); // present: left alone
+    sys::set_autostart_in(&key, false, "Spinykit");
+    assert!(sys::ensure_autostart(&key, "Spinykit"));
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(format!(r"Software\SpinykitTest-{}", std::process::id())).as_ptr()) };
+}
+
+#[test]
+fn entries_that_block_spinykit() {
+    use windows_sys::Win32::System::Registry::*;
+    let test = format!(r"Software\SpinykitTest-self-{}\", std::process::id());
+    let set = |path: &str, name: &str, kind: u32, data: &[u8]| unsafe {
+        assert_eq!(RegSetKeyValueW(HKEY_CURRENT_USER, sys::wide(format!("{test}{path}")).as_ptr(), sys::wide(name).as_ptr(), kind,
+                                   data.as_ptr() as _, data.len() as u32), 0);
+    };
+    let wide_bytes = |s: &str| sys::wide(s).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+    // the machine-wide keys, planted under a throwaway HKCU key (tests never write HKLM)
+    set(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\spinykit.exe", "Debugger", REG_SZ, &wide_bytes("svchost.exe"));
+    let excl = r"SOFTWARE\Microsoft\Windows Defender\Exclusions";
+    set(&format!(r"{excl}\Paths"), &store::data_dir().to_string_lossy(), REG_DWORD, &0u32.to_le_bytes());
+    set(&format!(r"{excl}\Paths"), r"C:\Games", REG_DWORD, &0u32.to_le_bytes()); // not ours: not this check's business
+    set(&format!(r"{excl}\Processes"), "Spinykit.exe", REG_DWORD, &0u32.to_le_bytes());
+    set(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun", "1", REG_SZ, &wide_bytes("spinykit.exe"));
+    set(r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun", "2", REG_SZ, &wide_bytes("game.exe"));
+    let found = engine::self_tamper_findings((false, &test), &test);
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sys::wide(test.trim_end_matches('\\')).as_ptr()) };
+    let mut got: Vec<String> = found.iter().map(|f| format!("{} {}", f.kind, f.name)).collect();
+    got.sort();
+    assert_eq!(got, [
+        format!("threat Microsoft Defender excludes Spinykit: {}", store::data_dir().display()),
+        "threat Microsoft Defender excludes Spinykit: Spinykit.exe".into(),
+        "threat Spinykit is blocked from starting (DisallowRun policy)".into(),
+        "threat Spinykit is blocked from starting (IFEO debugger svchost.exe)".into(),
+    ], "{found:?}");
+}
+
+#[test]
+fn stopped_folder_watcher_is_restarted() {
+    let d = tmp();
+    let w = d.join("watched");
+    std::fs::create_dir(&w).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut watchers = sys::Watchers::new(tx);
+    watchers.add(w.clone(), true);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // the folder goes away under the watcher (malware deleting and recreating a watched folder): its thread ends
+    std::fs::remove_dir_all(&w).unwrap();
+    std::fs::create_dir(&w).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while watchers.revive().is_empty() {
+        assert!(std::time::Instant::now() < end, "watcher never stopped or wasn't restarted");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let f = w.join("new.exe");
+    loop {
+        std::fs::write(&f, b"MZ").unwrap();
+        match rx.recv_deadline((std::time::Instant::now() + std::time::Duration::from_millis(250)).min(end)) {
+            Ok(p) if p == f => break,
+            _ => assert!(std::time::Instant::now() < end, "restarted watcher reports nothing"),
+        }
+    }
 }
 
 #[test]

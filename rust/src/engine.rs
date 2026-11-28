@@ -278,6 +278,7 @@ pub struct Sigs {
     pub member: Option<yara_x::Rules>, // ClamAV's Container rules: archive/document members only; loaded with `deep`
     pub clam: Option<Clam>,
     pub ver: String, // cached engine hits are reused only while this matches
+    pub changed: Vec<String>, // signature files that differ from what the last update wrote, or are gone
 }
 
 fn yara_scanner(rules: &yara_x::Rules) -> yara_x::Scanner<'_> {
@@ -1286,10 +1287,49 @@ const POLICIES: &[(&str, &str, &str)] = &[
     (r"Software\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring", "Defender behaviour monitoring turned off by policy"),
 ];
 
+/// A path or program name that is Spinykit's own program or data folder.
+fn targets_us(v: &str) -> bool {
+    let v = v.to_lowercase().replace('/', "\\");
+    let v = v.trim_matches(['"', ' ']).trim_end_matches('\\');
+    let data = data_dir().to_string_lossy().to_lowercase();
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    v.rsplit('\\').next() == Some("spinykit.exe") || (!exe.is_empty() && v == exe) || v == data || v.starts_with(&format!("{data}\\"))
+}
+
+/// Entries that stop Spinykit from starting or hide files from it: an IFEO debugger on spinykit.exe (Windows
+/// runs the "debugger" instead), a Defender exclusion of our program or data folder, or the Explorer DisallowRun
+/// policy naming us. `lm` is the hive and prefix of the machine-wide keys and `user` the prefix of HKCU ones (tests
+/// point both at a throwaway HKCU key).
+pub fn self_tamper_findings(lm: (bool, &str), user: &str) -> Vec<Finding> {
+    let (machine, pre) = lm;
+    let hive = if machine { "HKLM" } else { "HKCU" };
+    let mut out = vec![];
+    let ifeo = format!(r"{pre}SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\spinykit.exe");
+    if let Some(d) = sys::reg_string(machine, &ifeo, "Debugger") {
+        out.push(finding("threat", format!("Spinykit is blocked from starting (IFEO debugger {d})"), format!(r"{hive}\{ifeo}\Debugger")));
+    }
+    for base in [r"SOFTWARE\Microsoft\Windows Defender\Exclusions", r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"] {
+        for kind in ["Paths", "Processes"] {
+            let key = format!(r"{pre}{base}\{kind}");
+            for v in sys::reg_names(machine, &key).into_iter().filter(|v| targets_us(v)) {
+                out.push(finding("threat", format!("Microsoft Defender excludes Spinykit: {v}"), format!(r"{hive}\{key}")));
+            }
+        }
+    }
+    let disallow = format!(r"{user}Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun");
+    for n in sys::reg_names(false, &disallow) {
+        if sys::reg_string(false, &disallow, &n).is_some_and(|v| targets_us(&v)) {
+            out.push(finding("threat", "Spinykit is blocked from starting (DisallowRun policy)", format!(r"HKCU\{disallow}\{n}")));
+        }
+    }
+    out
+}
+
 /// Hosts file, policies, Defender exclusions, proxy and user root certificates. `user` prefixes every HKCU path
 /// and `user_root` names the user certificate store (tests point both at throwaway places).
 pub fn tamper_findings(hosts: &Path, user: &str, user_root: &str) -> Vec<Finding> {
     let mut out = std::fs::read(hosts).map(|b| hosts_findings(&String::from_utf8_lossy(&b), &hosts.to_string_lossy())).unwrap_or_default();
+    out.extend(self_tamper_findings((true, ""), user));
     for (machine, hive) in [(false, "HKCU"), (true, "HKLM")] {
         let pre = if machine { "" } else { user };
         for (key, value, name) in POLICIES {
@@ -1307,7 +1347,7 @@ pub fn tamper_findings(hosts: &Path, user: &str, user_root: &str) -> Vec<Finding
     };
     for base in [r"SOFTWARE\Microsoft\Windows Defender\Exclusions", r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions"] {
         for kind in ["Paths", "Processes", "Extensions"] {
-            for v in sys::reg_names(true, &format!(r"{base}\{kind}")) {
+            for v in sys::reg_names(true, &format!(r"{base}\{kind}")).into_iter().filter(|v| !targets_us(v)) {
                 let ext = format!(".{}", v.trim_start_matches(['*', '.']).to_lowercase());
                 let bad = if kind == "Extensions" { EXEC_EXT.contains(&ext.as_str()) } else { risky_place(&v) };
                 if bad {
