@@ -1083,3 +1083,29 @@ fn container_signatures_check_archive_members_only() {
     s.member = Some(yara_x::compile(rule.as_str()).unwrap());
     assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Andr.Test-1", "app.apk > classes.dex")]);
 }
+
+#[test]
+fn pdf_streams_and_attachments_are_scanned() {
+    use crate::docs::tests::flate_obj;
+    let d = tmp();
+    let mut pdf = b"%PDF-1.7\n3 0 obj\n<</Type/Filespec/F(notes.txt)/EF<</F 5 0 R>>>>\nendobj\n".to_vec();
+    pdf.extend(flate_obj(4, "", b"BT (SPINY_TEST_MARKER_42) Tj ET"));
+    pdf.extend(flate_obj(5, "/Type/EmbeddedFile", BAD));
+    std::fs::write(d.join("x.pdf"), &pdf).unwrap();
+    let rule = r#"rule Test_Marker { strings: $a = "SPINY_TEST_MARKER_42" condition: $a }"#;
+    assert_eq!(run(&d, &sigs(Some(rule)), None, &HashSet::new()),
+               [t("threat", "Test-Bad", "x.pdf > notes.txt"), t("threat", "YARA: Test_Marker (inside PDF)", "x.pdf")]);
+}
+
+#[test]
+fn onenote_attachments_are_scanned() {
+    let d = tmp();
+    let mut one = b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d".to_vec();
+    one.extend(vec![0; 100]);
+    one.extend(b"\xe7\x16\xe3\xbd\x65\x26\x11\x45\xa4\xc4\x8d\x4d\x0b\x7a\x9e\xac");
+    one.extend((BAD.len() as u64).to_le_bytes());
+    one.extend([0; 12]);
+    one.extend(BAD);
+    std::fs::write(d.join("x.one"), &one).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("threat", "Test-Bad", "x.one > embedded1.bin")]);
+}
