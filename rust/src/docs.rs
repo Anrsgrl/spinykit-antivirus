@@ -312,7 +312,7 @@ fn onenote_files(data: &[u8]) -> Vec<(String, Vec<u8>)> {
 }
 
 /// An extension for a nameless embedded file, from what it holds, so the matching checks run on it.
-fn guess_ext(body: &[u8]) -> &'static str {
+pub(crate) fn guess_ext(body: &[u8]) -> &'static str {
     let l = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_lowercase();
     let magic: [(&[u8], &str); 8] = [(b"MZ", "exe"), (b"PK\x03\x04", "zip"), (b"%PDF", "pdf"), (OLE, "doc"), (b"Rar!", "rar"),
                                      (b"7z\xbc\xaf\x27\x1c", "7z"), (LNK, "lnk"), (b"{\\rt", "rtf")];

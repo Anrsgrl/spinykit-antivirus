@@ -29,13 +29,13 @@ const ARCHIVE_EXT: &[&str] = &[".zip", ".jar", ".apk"];
 const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".pptx", ".pptm", ".dotm", ".xltm"];
 // opened in memory by scan_bytes: appended archives, PDF/OneNote attachments, OLE2 streams
 const CONTAINERS: &[&str] = &[".exe", ".pdf", ".one", ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot", ".msi", ".msp", ".msg", ".pub", ".vsd",
-                            ".rtf", ".html", ".htm", ".svg"];
+                            ".rtf", ".html", ".htm", ".svg", ".asar"];
 // bsdtar 3.8 (System32 tar.exe) reads all of these; .img is usually an ISO. It can't read .vhd, .msi or .arj.
 const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
                               ".zst", ".tzst", ".cpio", ".xar"];
 // YARA only runs on types that can carry code; skipping photos/videos makes the first scan several times faster
 const YARA_EXTRA: &[&str] = &[".doc", ".xls", ".ppt", ".rtf", ".pdf", ".htm", ".html", ".svg", ".wsf", ".chm", ".one",
-                              ".iso", ".img", ".py", ".sh", ".so", ".dylib", ".elf", ".bin", ".dat", ".tmp", ""];
+                              ".iso", ".img", ".py", ".pyc", ".sh", ".so", ".dylib", ".elf", ".bin", ".dat", ".tmp", ""];
 const MAGIC: &[&[u8]] = &[b"MZ", b"\x7fELF", b"%PDF", b"\xd0\xcf\x11\xe0", b"{\\rtf", b"#!", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"];
 
 pub fn ext_of(name: &str) -> String {
@@ -495,14 +495,15 @@ fn pe_anomalies(data: &[u8], sections: &[Section]) -> Vec<(u32, &'static str)> {
     let cert = dir(4).map_or(data.len(), |(o, _)| (o as usize).clamp(end, data.len()));
     let overlay = &data[end..cert.max(end)];
     const DOS: &[u8] = b"This program cannot be run in DOS mode";
-    if overlay.len() > 1024 {
+    let rsrc = dir(2).and_then(|(r, _)| holder(r).map(|i| (rva(r), sections[i].2)));
+    // an installer's compressed payload is supposed to follow the program
+    if overlay.len() > 1024 && crate::bundles::installer(data, rsrc.map_or(&[][..], |r| r.1)).is_none() {
         if overlay.windows(DOS.len()).any(|w| w == DOS) {
             out.push((3, "program appended after the end"));
         } else if overlay.len() > 64 << 10 && entropy(&overlay[..overlay.len().min(1 << 20)]) > 7.5 {
             out.push((1, "encrypted data appended"));
         }
     }
-    let rsrc = dir(2).and_then(|(r, _)| holder(r).map(|i| (rva(r), sections[i].2)));
     let types: Vec<u32> = rsrc.and_then(|(o, _)| o).map(|o| {
         let count = u16at(o + 12).unwrap_or(0) as usize + u16at(o + 14).unwrap_or(0) as usize;
         (0..count.min(64)).filter_map(|i| u32at(o + 16 + 8 * i)).collect()
@@ -559,7 +560,8 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
             .map(|h| format!("{h} (inside UPX-packed code)")).collect::<Vec<_>>());
     }
     hits.extend(pe_score(data, &sections).map(|f| format!("~{f}")));
-    if crate::script::SCRIPT_EXT.contains(&ext) && data.len() <= 4 << 20 {
+    // .pyc: PyInstaller's scripts and modules (marshalled code keeps its strings as they are)
+    if (crate::script::SCRIPT_EXT.contains(&ext) || ext == ".pyc") && data.len() <= 4 << 20 {
         let payloads = timed("script payloads", || crate::script::payloads(data));
         hits.extend(timed("script checks", || crate::script::check_with(data, &payloads)));
         // one YARA pass over all payloads: minified JS has hundreds of strings that merely look like base64
@@ -633,9 +635,17 @@ fn member_findings(data: &[u8], ext: &str, container: &str, shown: &str, sigs: &
         let fits = |m: &yara_x::Rule| m.metadata().all(|(k, v)| k != "container" || matches!(v, yara_x::MetaValue::String(t) if !ty.is_empty() && t == ty));
         names.extend(r.matching_rules().filter(fits).map(|m| shown_name(&m)));
     }
+    // packages inside an archive (an Electron node_modules.asar) get the same allowance as on disk
+    let l = shown.to_lowercase().replace('/', "\\");
+    let package = in_package_dir(&l) || l.contains("node_modules.asar >") || l.contains("\\node_modules\\");
     for n in names {
+        // rules that describe the installer's own parts (NSIS plugins) say nothing about an NSIS installer
+        if container == ".nsis" && n.to_lowercase().contains("nsis") || package && n.starts_with("Suspicious script") {
+            continue;
+        }
         let shown_name = if n.contains(": ") { n.clone() } else { format!("ClamAV: {n}") };
-        found.push(finding(clam_kind(&n), shown_name, shown));
+        let kind = if package && n.starts_with("Script:") { "suspicious" } else { clam_kind(&n) };
+        found.push(finding(kind, shown_name, shown));
     }
     found
 }
@@ -684,6 +694,11 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
     }
     // OLE2 streams, document attachments, smuggled payloads, UDF files: checked like archive members
     let (container, files) = crate::docs::embedded(data);
+    // programs carrying their payload: PyInstaller, .NET single-file, NSIS; Electron app.asar archives
+    let (container, files) = match crate::bundles::members(data) {
+        Some(b) if files.is_empty() => b,
+        _ => (container, files),
+    };
     if !files.is_empty() {
         let mut found = vec![];
         for (name, bytes) in files {
