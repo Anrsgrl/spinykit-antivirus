@@ -986,11 +986,13 @@ fn persistence_entries() {
         p("Scheduled task \\Cleanup", "cmd.exe /c vssadmin delete shadows /all /quiet".into(), None),
         p("WMI subscription Evil", "powershell -w hidden -c calc".into(), Some(("suspicious", "WMI event subscription runs a command"))),
         p("Scheduled task \\Normal", r"C:\Windows\System32\defrag.exe -c".into(), None),
+        p("Scheduled task \\ChromeTask", r"cmd /c start chrome --load-extension=C:\Users\x\AppData\Local\ext".into(), None),
     ];
     let mut got: Vec<(String, String)> = engine::persistence_findings(&entries, &HashSet::new()).into_iter().map(|f| (f.kind.to_string(), f.name)).collect();
     got.sort();
     assert_eq!(got, [
         ("suspicious".into(), "Suspicious script: Hidden PowerShell window (WMI subscription Evil)".into()),
+        ("suspicious".into(), "Suspicious script: Starts the browser with a hidden extension (Scheduled task \\ChromeTask)".into()),
         ("suspicious".into(), "Unsigned program starts with Windows from a user folder (Scheduled task \\Updater)".into()),
         ("suspicious".into(), "WMI event subscription runs a command: powershell -w hidden -c calc (WMI subscription Evil)".into()),
         ("threat".into(), "Script: Deletes shadow copies (ransomware) (Scheduled task \\Cleanup)".into()),

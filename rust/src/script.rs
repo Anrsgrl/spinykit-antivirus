@@ -29,6 +29,8 @@ const RULES: &[(&str, bool, &[&str])] = &[
     ("Hidden PowerShell window", false, &["powershell", "-w", "hidden"]),
     ("Hidden PowerShell window", false, &["powershell", "windowstyle", "hidden"]),
     ("Clears Windows event logs", true, &["wevtutil", " cl "]),
+    // ChromeLoader & co.: a task or shortcut starts the browser with an extension that is in no store
+    ("Starts the browser with a hidden extension", false, &["--load-extension"]),
 ];
 
 pub(crate) fn base64(s: &str) -> Option<Vec<u8>> {
