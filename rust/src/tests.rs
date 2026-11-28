@@ -34,7 +34,7 @@ fn tmp() -> Tmp {
 fn sigs(rules: Option<&str>) -> Sigs {
     let mut known = Known::default();
     known.insert(&hex::encode(Sha256::digest(BAD)), "Test-Bad");
-    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], norm: None, clam: None, ver: "v1".into() }
+    Sigs { known, rules: rules.map(|r| yara_x::compile(r).unwrap()), deep: vec![], norm: None, member: None, clam: None, ver: "v1".into() }
 }
 
 /// (kind, name, path relative to `dir`) of every finding, sorted.
@@ -1069,4 +1069,17 @@ fn yara_sees_decoded_script_payloads() {
     std::fs::write(d.join("loader.ps1"), b"$p = [Convert]::FromBase64String('U1BJTllfVEVTVF9NQVJLRVJfNDI=')").unwrap();
     let rule = r#"rule Test_Marker { strings: $a = "SPINY_TEST_MARKER_42" condition: $a }"#;
     assert_eq!(run(&d, &sigs(Some(rule)), None, &HashSet::new()), [t("threat", "YARA: Test_Marker (decoded)", "loader.ps1")]);
+}
+
+#[test]
+fn container_signatures_check_archive_members_only() {
+    let d = tmp();
+    let member = b"dex\n035 http://evil.test/check.php?id=";
+    std::fs::write(d.join("app.apk"), zip_bytes(&[("classes.dex", member)])).unwrap();
+    std::fs::write(d.join("classes.dex"), member).unwrap(); // the same bytes on their own: not this rule's job
+    let rule = crate::clamyara::ldb_rule("Andr.Test-1;Engine:51-255,Container:CL_TYPE_ZIP,Target:0;0&1;0:646578;687474703a2f2f6576696c2e74657374", 1).unwrap();
+    assert!(rule.starts_with("rule member_"));
+    let mut s = sigs(None);
+    s.member = Some(yara_x::compile(rule.as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Andr.Test-1", "app.apk > classes.dex")]);
 }

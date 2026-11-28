@@ -272,6 +272,7 @@ pub struct Sigs {
     pub rules: Option<yara_x::Rules>,
     pub deep: Vec<yara_x::Rules>, // ClamAV body/logical rules in parts (~800 MB in all), loaded only for manual scans
     pub norm: Option<yara_x::Rules>, // ClamAV's HTML/mail/text rules, for normalized text; loaded with `deep`
+    pub member: Option<yara_x::Rules>, // ClamAV's Container rules: archive/document members only; loaded with `deep`
     pub clam: Option<Clam>,
     pub ver: String, // cached engine hits are reused only while this matches
 }
@@ -307,11 +308,11 @@ fn shown_name(m: &yara_x::Rule) -> String {
 }
 
 /// One YARA-X scanner per rule set (core, and ClamAV body rules during manual scans). One per thread.
-pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>, Option<yara_x::Scanner<'r>>);
+pub struct Scanners<'r>(Vec<yara_x::Scanner<'r>>, Option<yara_x::Scanner<'r>>, Option<yara_x::Scanner<'r>>);
 
 impl<'r> Scanners<'r> {
     pub fn new(sigs: &'r Sigs) -> Self {
-        Scanners(sigs.rules.iter().chain(&sigs.deep).chain([behaviour_rules()]).map(yara_scanner).collect(), sigs.norm.as_ref().map(yara_scanner))
+        Scanners(sigs.rules.iter().chain(&sigs.deep).chain([behaviour_rules()]).map(yara_scanner).collect(), sigs.norm.as_ref().map(yara_scanner), sigs.member.as_ref().map(yara_scanner))
     }
 }
 
@@ -561,6 +562,9 @@ fn member_findings(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &m
     }
     let mut names: Vec<String> = sigs.clam.as_ref().map(|c| c.lookup(&sha256, &md5)).unwrap_or_default();
     names.extend(engine_hits(data, ext, sigs, scanner).into_iter().filter(|h| !h.starts_with('~')));
+    if let Some(s) = &mut scanner.2 && let Ok(r) = s.scan(data) {
+        names.extend(r.matching_rules().map(|m| shown_name(&m)));
+    }
     for n in names {
         let shown_name = if n.contains(": ") { n.clone() } else { format!("ClamAV: {n}") };
         found.push(finding(clam_kind(&n), shown_name, shown));

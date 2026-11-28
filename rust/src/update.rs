@@ -123,6 +123,10 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     if hashes.len() < 10_000 {
         return Err(format!("Hash list looks broken ({} entries), kept the old one", hashes.len()));
     }
+    // the source drops older entries over time; malware stays malware, so keep what we had (capped for RAM)
+    let old = std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_default();
+    let room = 400_000usize.saturating_sub(hashes.len());
+    hashes.extend(old.split_whitespace().filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())).map(String::from).take(room));
 
     let release: Value = serde_json::from_slice(&fetch(YARA_RELEASE, None).map_err(e)?).map_err(|x| x.to_string())?;
     let forge = |package: &str| -> Result<(yara_x::Rules, usize), String> {
@@ -156,7 +160,7 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         save("extended.yrx", &ext.serialize().map_err(|x| x.to_string())?)?;
     }
     // "c2": the converter's version, bump it when clamyara converts more, so the body rules get rebuilt
-    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c3", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
+    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c4", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
     let old_meta = read_json(&dir.join("version.json"));
     let clam = if clam_ver.as_ref().ok().is_some_and(|v| old_meta["clam_body_ver"] == v.as_str()) && has_body_rules(dir) {
         Err(io::Error::other("unchanged")) // same ClamAV databases as last time: keep the compiled parts
@@ -203,11 +207,15 @@ pub fn has_body_rules(dir: &Path) -> bool {
 /// Compiles converted ClamAV rules in parts of 70k, one after the other: one big compile needed ~6 GB of RAM, a
 /// part needs a fraction. All parts are written first, then swapped in, so a failure keeps the old set.
 fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
-    // the HTML/mail/text rules go to their own small set: only normalized text is scanned with it
-    let (norm, lines): (Vec<&str>, Vec<&str>) = src.lines().filter(|l| l.starts_with("rule ")).partition(|l| l.starts_with("rule norm_"));
     let imports = "import \"pe\"\n";
-    let (rules, _) = compile_rules(&norm.iter().map(|l| format!("{l}\n")).collect::<String>());
-    std::fs::write(dir.join("text.yrx"), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+    // small sets of their own: HTML/mail/text rules scan only normalized text, Container rules only archive members
+    let (lines, mut small): (Vec<&str>, Vec<&str>) = src.lines().filter(|l| l.starts_with("rule ")).partition(|l| l.starts_with("rule clam_"));
+    for (prefix, file) in [("rule norm_", "text.yrx"), ("rule member_", "member.yrx")] {
+        let (set, rest): (Vec<&str>, Vec<&str>) = small.into_iter().partition(|l| l.starts_with(prefix));
+        small = rest;
+        let (rules, _) = compile_rules(&format!("{imports}{}", set.iter().map(|l| format!("{l}\n")).collect::<String>()));
+        std::fs::write(dir.join(file), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+    }
     let parts = lines.chunks(70_000).count();
     for (i, part) in lines.chunks(70_000).enumerate() {
         let text: String = part.iter().map(|l| format!("{l}\n")).collect();
@@ -248,8 +256,8 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     let clam = Clam::open(&folder).ok();
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
     let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b2"; // b2: behaviour.yar + normalized-text rules version, bump on change // cached hits from a lighter scan don't count
-    let norm = if deep.is_empty() { None } else { load("text.yrx") };
-    Sigs { known, rules, deep, norm, clam, ver }
+    let (norm, member) = if deep.is_empty() { (None, None) } else { (load("text.yrx"), load("member.yrx")) };
+    Sigs { known, rules, deep, norm, member, clam, ver }
 }
 
 /// Asks CIRCL hashlookup about SHA-1 hashes (only hashes are sent). Returns {sha1: source that flags it}.

@@ -251,6 +251,7 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     let (name, tdb, logic, subs) = (p[0], p[1], p[2], &p[3..]);
     let mut conds = vec![];
     let norm = tdb.split(',').any(|kv| matches!(kv, "Target:3" | "Target:4" | "Target:7"));
+    let mut member = false;
     for kv in tdb.split(',') {
         let (k, v) = kv.split_once(':')?;
         match k {
@@ -264,7 +265,10 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
                 let (a, b) = v.split_once('-').unwrap_or((v, v));
                 conds.push(format!("pe.number_of_sections >= {} and pe.number_of_sections <= {}", a.parse::<u64>().ok()?, b.parse::<u64>().ok()?));
             }
-            _ => return None, // Container, IconGroup...: needs ClamAV's context
+            // only for files inside a ZIP/OLE/mail/PDF...: these go to a set that scans archive members only
+            // shortcut: the container's type isn't checked (any archive member qualifies); check it if they misfire
+            "Container" if !norm => member = true,
+            _ => return None, // IconGroup...: needs ClamAV's context
         }
     }
     let mut strings = String::new();
@@ -290,7 +294,8 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
         logic = format!("({logic}) and {}", positions.join(" and "));
     }
     conds.push(format!("({logic})"));
-    Some(format!("rule {}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", if norm { "norm" } else { "clam" }, quote(name), conds.join(" and ")))
+    let kind = if norm { "norm" } else if member { "member" } else { "clam" };
+    Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
 }
 
 /// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
@@ -429,7 +434,7 @@ mod debug {
                 for (i, line) in String::from_utf8_lossy(&raw).lines().enumerate() {
                     let ok = match kind.as_str() {
                         "ndb" => super::ndb_rule(line, 0).is_some(),
-                        "ldb" => line.contains("Container") || super::ldb_rule(line, 0).is_some(),
+                        "ldb" => super::ldb_rule(line, 0).is_some(),
                         _ => true,
                     };
                     let skip = (kind == "ndb" && (line.split(':').nth(2).is_some_and(|o| o.starts_with('S'))
