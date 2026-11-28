@@ -430,10 +430,11 @@ impl App {
     /// Process-start protection: once a second, programs that just started are checked like a new file, plus their
     /// command line; a threat is stopped and, if its program lives in the user's folders, quarantined.
     /// Listing PIDs costs ~0.1 ms, so idle cost is nil.
-    fn procmon(&self) {
+    fn procmon(self: &Arc<Self>) {
         let home = engine::dirs_home();
         let mut known: HashSet<u32> = sys::pids().into_iter().collect(); // already running: the quick scan's job
         let mut seen = HashMap::new();
+        let mut deep_seen: HashSet<PathBuf> = HashSet::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let now: HashSet<u32> = sys::pids().into_iter().collect();
@@ -447,9 +448,14 @@ impl App {
             let sigs = self.sigs();
             let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+            let mut late = vec![];
             for (pid, exe) in new {
                 let (found, stopped) = engine::check_process(pid, &exe, &sigs, &mut scanner, &mut seen, &ignored);
                 if found.is_empty() {
+                    if exe.starts_with(&home) && !deep_seen.contains(&exe) && !sys::is_signed(&exe) {
+                        deep_seen.insert(exe.clone());
+                        late.push((pid, exe));
+                    }
                     continue;
                 }
                 let program_bad = found.iter().any(|f| !f.name.contains("(command line: "));
@@ -459,6 +465,26 @@ impl App {
                 let list: Vec<Value> = found.iter().map(|f| json!([f.kind, format!("{}{note}", f.name), f.path])).collect();
                 self.alert(list, None);
             }
+            // an unsigned program from the user's folders also gets ClamAV's body rules: in a child process, in the
+            // background (~3 s, while it already runs), then it is stopped and quarantined if they flag it
+            if !late.is_empty() && update::has_body_rules(&data_dir()) {
+                let app = self.clone();
+                std::thread::spawn(move || app.late_check(late));
+            }
+        }
+    }
+
+    fn late_check(&self, late: Vec<(u32, PathBuf)>) {
+        let files: Vec<(PathBuf, bool)> = late.iter().map(|(_, p)| (p.clone(), false)).collect();
+        for (path, _, found) in deep_check(&files).unwrap_or_default() {
+            let found: Vec<_> = found.into_iter().filter(|f| f.kind == "threat").collect();
+            if found.is_empty() {
+                continue;
+            }
+            let stopped = late.iter().filter(|(pid, p)| *p == path && sys::image(*pid).as_ref() == Some(p)).fold(false, |s, (pid, _)| sys::kill(*pid) | s);
+            let moved = store::quarantine(&path.to_string_lossy(), &found[0].name, &Self::qdir()).is_ok();
+            let note = match (stopped, moved) { (true, true) => " (process stopped, file quarantined)", (_, true) => " (file quarantined)", (true, _) => " (process stopped)", _ => "" };
+            self.alert(found.iter().map(|f| json!([f.kind, format!("{}{note}", f.name), f.path])).collect(), None);
         }
     }
 

@@ -1179,3 +1179,13 @@ fn onenote_attachments_are_scanned() {
     std::fs::write(d.join("x.one"), &one).unwrap();
     assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("threat", "Test-Bad", "x.one > embedded1.bin")]);
 }
+
+/// Writes a sealed body-rule set with one test rule into SPINY_OUT, for end-to-end checks of the deep (child) paths.
+/// Run by hand: SPINY_OUT=<dir> cargo test --release make_test_body_rules -- --ignored
+#[test]
+#[ignore]
+fn make_test_body_rules() {
+    let dir = PathBuf::from(std::env::var("SPINY_OUT").unwrap());
+    let rules = yara_x::compile(r#"rule clam_1 { meta: clam = "Test.LateCheck" strings: $a = "SPINY_LATE_MARKER_7781" condition: $a }"#).unwrap();
+    std::fs::write(dir.join("body-0.yrx"), update::seal(&rules).unwrap()).unwrap();
+}

@@ -255,7 +255,7 @@ pub fn scramble(b: &mut [u8]) {
 
 /// Compiled rules as written to disk: scrambled, because they hold malware strings verbatim and other antivirus
 /// programs (Windows Defender) quarantine them otherwise. Not secrecy, only so no byte pattern matches.
-fn seal(rules: &yara_x::Rules) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(rules: &yara_x::Rules) -> Result<Vec<u8>, String> {
     let mut b = rules.serialize().map_err(|x| x.to_string())?;
     scramble(&mut b);
     Ok([SEALED, &b].concat())
