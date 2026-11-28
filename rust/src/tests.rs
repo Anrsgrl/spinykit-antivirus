@@ -222,11 +222,18 @@ fn watch_reports_changes_in_subfolders() {
     std::fs::create_dir_all(d.join("a/b")).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     sys::watch(d.to_path_buf(), true, tx);
-    std::thread::sleep(std::time::Duration::from_millis(200)); // let the watcher start
     let f = d.join(r"a\b\new.exe");
-    std::fs::write(&f, b"MZ").unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while rx.recv_deadline(end).unwrap() != f {} // the folder's own change may come first
+    // the watcher starts on its own thread and gives no ready signal: write until it reports the file
+    // (a busy machine, e.g. the test suite in parallel, can take well over 200 ms to start it)
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        std::fs::write(&f, b"MZ").unwrap();
+        let next = (std::time::Instant::now() + std::time::Duration::from_millis(250)).min(end);
+        match rx.recv_deadline(next) {
+            Ok(p) if p == f => break,
+            _ => assert!(std::time::Instant::now() < end, "no change reported for {}", f.display()),
+        }
+    }
 }
 
 #[test]
@@ -1206,6 +1213,51 @@ fn deep_scan_memory_comes_back() {
     let dropped = ram_mb();
     println!("before {before} MB, loaded {loaded} MB, dropped {dropped} MB");
     assert!(dropped < before + 100, "{dropped} MB kept after the scan");
+}
+
+#[test]
+fn ole_streams_are_scanned_as_members() {
+    use crate::docs::tests::cfb;
+    let d = tmp();
+    let marker = b"SPINY ole marker";
+    std::fs::write(d.join("x.doc"), cfb(&[("WordDocument", marker), ("Payload", BAD)])).unwrap();
+    // an OLE object embedded in a docx is opened too
+    std::fs::write(d.join("y.docx"), zip_bytes(&[("word/embeddings/oleObject1.bin", &cfb(&[("Ole10Native", BAD)]))])).unwrap();
+    let rule = crate::clamyara::ldb_rule("Doc.Test-1;Engine:51-255,Container:CL_TYPE_MSOLE2,Target:0;0;5350494e59206f6c65206d61726b6572", 1).unwrap();
+    let mut s = sigs(None);
+    s.member = Some(yara_x::compile(rule.as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [
+        t("threat", "ClamAV: Doc.Test-1", "x.doc > WordDocument"),
+        t("threat", "Test-Bad", "x.doc > Payload"),
+        t("threat", "Test-Bad", "y.docx > word/embeddings/oleObject1.bin > Ole10Native"),
+    ]);
+}
+
+#[test]
+fn clean_doc_and_msi_stay_clean() {
+    use crate::docs::tests::cfb;
+    let d = tmp();
+    let doc = cfb(&[("\u{1}CompObj", b"\x01\0\xfe\xffMicrosoft Word-Dokument\0"), ("WordDocument", &[0xec, 0xa5, 0xc1, 0, 0x41, 0, 0x09, 4]), ("1Table", &[0; 5000])]);
+    std::fs::write(d.join("letter.doc"), doc).unwrap();
+    // MSI stream names are packed ("\u{4840}..." = "!_Tables"); a custom-action DLL is an ordinary program
+    let msi = cfb(&[("\u{4840}\u{3f7f}\u{4164}\u{422f}\u{4836}", b"Property\0File\0"), ("\u{5}SummaryInformation", b"Installer"), ("Binary.Setup", b"MZ\x90\0clean helper")]);
+    std::fs::write(d.join("setup.msi"), msi).unwrap();
+    let rule = crate::clamyara::ldb_rule("Doc.Test-1;Engine:51-255,Container:CL_TYPE_MSOLE2,Target:0;0;5350494e59206f6c65206d61726b6572", 1).unwrap();
+    let mut s = sigs(None);
+    s.member = Some(yara_x::compile(rule.as_str()).unwrap());
+    assert!(run(&d, &s, None, &HashSet::new()).is_empty());
+}
+
+#[test]
+fn seven_zip_members_get_container_signatures() {
+    let (d, src) = (tmp(), tmp());
+    std::fs::write(src.join("m.bin"), b"SPINY 7z marker").unwrap();
+    bsdtar(&d.join("p.7z"), &["--format=7zip"], &src, "m.bin");
+    bsdtar(&d.join("p.zip"), &["--format=zip"], &src, "m.bin");
+    let rule = crate::clamyara::ldb_rule("Arc.Test-1;Engine:51-255,Container:CL_TYPE_7Z,Target:0;0;5350494e5920377a206d61726b6572", 1).unwrap();
+    let mut s = sigs(None);
+    s.member = Some(yara_x::compile(rule.as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Arc.Test-1", "p.7z > m.bin")]);
 }
 
 #[test]

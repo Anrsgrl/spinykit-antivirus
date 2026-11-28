@@ -382,6 +382,99 @@ fn ovba(data: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn is_ole(data: &[u8]) -> bool {
+    data.starts_with(OLE)
+}
+
+/// A stream name: MSI tables store theirs packed two characters per UTF-16 unit (0x3800..0x4840).
+fn ole_name(units: &[u16]) -> String {
+    const T: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
+    let mut s = String::new();
+    for &c in units {
+        match c {
+            0x3800..0x4800 => { s.push(T[(c - 0x3800) as usize & 63] as char); s.push(T[((c - 0x3800) >> 6) as usize & 63] as char) }
+            0x4800..0x4840 => s.push(T[(c - 0x4800) as usize] as char),
+            0x4840 => s.push('!'),
+            0..0x20 | 0x2f | 0x5c => {} // \x05SummaryInformation, \x01CompObj; no path separators
+            _ => s.extend(char::from_u32(c as u32)),
+        }
+    }
+    s
+}
+
+/// Every stream of an OLE2 compound file (MS-CFB): legacy Office, .msi, Outlook .msg, OLE objects inside OOXML.
+/// At most 2000 streams and PDF_BUDGET bytes in all; sector chains are cut at the FAT's length, so loops end.
+pub fn ole_streams(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    const END: u32 = 0xffff_fffa; // and above: free / end of chain / FAT / DIFAT markers
+    let mut out = vec![];
+    let u16at = |o: usize| data.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    let u32at = |b: &[u8], o: usize| b.get(o..o + 4).map_or(u32::MAX, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let shift = u16at(0x1e);
+    if !is_ole(data) || !(9..=12).contains(&shift) {
+        return out;
+    }
+    let ss = 1usize << shift;
+    let sector = |s: u32| (s as usize + 1).checked_mul(ss).and_then(|o| data.get(o..o + ss));
+    let mut fat_secs: Vec<u32> = (0..109).map(|i| u32at(data, 0x4c + i * 4)).filter(|&s| s < END).collect();
+    let (mut d, mut hops) = (u32at(data, 0x44), 0);
+    while d < END && hops < 10_000 {
+        let Some(sec) = sector(d) else { break };
+        fat_secs.extend((0..ss / 4 - 1).map(|i| u32at(sec, i * 4)).filter(|&s| s < END));
+        d = u32at(sec, ss - 4);
+        hops += 1;
+    }
+    let fat: Vec<u32> = fat_secs.iter().filter_map(|&s| sector(s)).flat_map(|sec| sec.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()))).collect();
+    let chain = |start: u32, cap: usize| {
+        let (mut v, mut s, mut n) = (vec![], start, 0);
+        while s < END && v.len() < cap && n <= fat.len() {
+            let Some(b) = sector(s) else { break };
+            v.extend_from_slice(b);
+            s = fat.get(s as usize).copied().unwrap_or(u32::MAX);
+            n += 1;
+        }
+        v.truncate(cap);
+        v
+    };
+    let dir = chain(u32at(data, 0x30), 2001 * 128);
+    let Some(root) = dir.get(..128) else { return out };
+    let size_of = |e: &[u8]| if shift == 9 { u32at(e, 120) as usize } else { e.get(120..128).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()) as usize) };
+    let cutoff = u32at(data, 0x38) as usize;
+    let mini = chain(u32at(root, 116), size_of(root).min(PDF_BUDGET));
+    let minifat: Vec<u32> = chain(u32at(data, 0x3c), (u32at(data, 0x40) as usize).saturating_mul(ss).min(64 << 20))
+        .chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mss = 1usize << u16at(0x20).min(12);
+    let mut left = PDF_BUDGET;
+    for e in dir.chunks_exact(128).skip(1) {
+        if e[66] != 2 {
+            continue; // storages and empty slots
+        }
+        let size = size_of(e).min(left);
+        let start = u32at(e, 116);
+        let body = if size_of(e) < cutoff {
+            let (mut v, mut s, mut n) = (vec![], start, 0);
+            while s < END && v.len() < size && n <= minifat.len() {
+                let Some(b) = mini.get(s as usize * mss..s as usize * mss + mss) else { break };
+                v.extend_from_slice(b);
+                s = minifat.get(s as usize).copied().unwrap_or(u32::MAX);
+                n += 1;
+            }
+            v.truncate(size);
+            v
+        } else {
+            chain(start, size)
+        };
+        // name length in bytes, with the terminating NUL
+        let units: Vec<u16> = e[..(u16::from_le_bytes([e[64], e[65]]) as usize).min(64).saturating_sub(2)]
+            .chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        left -= body.len();
+        out.push((ole_name(&units), body));
+        if left == 0 || out.len() >= 2000 {
+            break;
+        }
+    }
+    out
+}
+
 fn has_vba(data: &[u8]) -> bool {
     find(data, &utf16("_VBA_PROJECT")).is_some() || has(data, "_VBA_PROJECT") || find(data, b"\x00Attribut").is_some()
 }
@@ -529,6 +622,75 @@ pub mod tests {
         assert_eq!(check(&one(b"<html>", "Open.hta")), ["Document: OneNote with embedded program"]);
         assert!(check(&one(b"\x89PNG", "photo.png")).is_empty());
         assert!(check(&one(b"{}", "data.json")).is_empty());
+    }
+
+    /// A minimal OLE2 file (512-byte sectors): streams under 4096 bytes go to the mini stream, like real files.
+    /// Up to 3 streams (one directory sector).
+    pub fn cfb(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        const EOC: u32 = 0xffff_fffe;
+        fn put(data: &[u8], fat: &mut Vec<u32>, secs: &mut Vec<u8>) -> u32 {
+            let start = fat.len() as u32;
+            let n = data.len().div_ceil(512).max(1);
+            for k in 0..n {
+                fat.push(if k + 1 < n { start + k as u32 + 1 } else { EOC });
+            }
+            let base = secs.len();
+            secs.extend(data);
+            secs.resize(base + n * 512, 0);
+            start
+        }
+        let entry = |name: &str, kind: u8, start: u32, size: usize| {
+            let mut e = vec![0u8; 128];
+            let w: Vec<u8> = name.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+            e[..w.len()].copy_from_slice(&w);
+            e[64..66].copy_from_slice(&(w.len() as u16).to_le_bytes());
+            e[66] = kind;
+            e[68..80].copy_from_slice(&[0xff; 12]); // no siblings or child
+            e[116..120].copy_from_slice(&start.to_le_bytes());
+            e[120..128].copy_from_slice(&(size as u64).to_le_bytes());
+            e
+        };
+        // sectors: 0 FAT, 1 directory, 2 mini FAT, then the mini stream and the big streams
+        let (mut fat, mut secs) = (vec![0xffff_fffd, EOC, EOC], vec![]);
+        let (mut mini, mut minifat, mut dir) = (vec![], vec![], vec![]);
+        for (name, body) in streams {
+            let start = if body.len() < 4096 {
+                let s = minifat.len() as u32;
+                let n = body.len().div_ceil(64).max(1);
+                minifat.extend((0..n).map(|k| if k + 1 < n { s + k as u32 + 1 } else { EOC }));
+                mini.extend_from_slice(body);
+                mini.resize(minifat.len() * 64, 0);
+                s
+            } else {
+                u32::MAX // set below
+            };
+            dir.push((name.to_string(), start, body.to_vec()));
+        }
+        let mini_start = put(&mini, &mut fat, &mut secs);
+        let mut dir_sec = entry("Root Entry", 5, mini_start, mini.len());
+        for (name, start, body) in &dir {
+            let start = if *start == u32::MAX { put(body, &mut fat, &mut secs) } else { *start };
+            dir_sec.extend(entry(name, 2, start, body.len()));
+        }
+        dir_sec.resize(512, 0);
+        let words = |v: &[u32]| { let mut s: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect(); s.resize(512, 0xff); s };
+        let mut h = OLE.to_vec();
+        h.resize(512, 0);
+        for (at, v) in [(0x2c, 1u32), (0x30, 1), (0x38, 4096), (0x3c, 2), (0x40, 1), (0x44, EOC), (0x4c, 0)] {
+            h[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        h[0x1e..0x22].copy_from_slice(&[9, 0, 6, 0]);
+        h[0x50..].fill(0xff);
+        [h, words(&fat), dir_sec, words(&minifat), secs].concat()
+    }
+
+    #[test]
+    fn ole_streams_are_read() {
+        let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let f = cfb(&[("\u{5}SummaryInformation", b"summary"), ("Data", &big), ("WordDocument", &[7; 100])]);
+        assert_eq!(ole_streams(&f), [("SummaryInformation".to_string(), b"summary".to_vec()), ("Data".into(), big), ("WordDocument".into(), vec![7; 100])]);
+        assert_eq!(ole_name(&[0x4840, 0x3800 + 10 + (11 << 6), 0x4800 + 12]), "!ABC"); // MSI table names
+        assert!(ole_streams(&f[..600]).len() < 3); // cut short: no panic
     }
 
     pub fn zlib(data: &[u8]) -> Vec<u8> {

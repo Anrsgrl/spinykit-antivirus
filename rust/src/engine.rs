@@ -27,6 +27,8 @@ const LAUNCH_EXT: &[&str] = &[".exe", ".msi", ".scr", ".com", ".pif", ".bat", ".
 const DOC_EXT: &[&str] = &[".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".mp3", ".mp4", ".zip", ".rar"];
 const ARCHIVE_EXT: &[&str] = &[".zip", ".jar", ".apk"];
 const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotm", ".xltm"];
+// opened in memory by scan_bytes: appended archives, PDF/OneNote attachments, OLE2 streams
+const CONTAINERS: &[&str] = &[".exe", ".pdf", ".one", ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot", ".msi", ".msp", ".msg", ".pub", ".vsd"];
 // bsdtar 3.8 (System32 tar.exe) reads all of these; .img is usually an ISO. It can't read .vhd, .msi or .arj.
 const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
                               ".zst", ".tzst", ".cpio", ".xar"];
@@ -572,6 +574,7 @@ fn clam_type(ext: &str) -> &'static str {
         ".xlsx" | ".xlsm" | ".xltm" => "CL_TYPE_OOXML_XL",
         ".pptx" | ".pptm" => "CL_TYPE_OOXML_PPT",
         ".pdf" => "CL_TYPE_PDF",
+        ".ole" => "CL_TYPE_MSOLE2",
         ".eml" => "CL_TYPE_MAIL",
         ".one" => "CL_TYPE_ONENOTE",
         ".rar" => "CL_TYPE_RAR",
@@ -648,11 +651,14 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
         let _ = std::fs::remove_file(&tmp);
         return found;
     }
-    // files attached to a PDF or OneNote section are checked like archive members
-    let files = crate::docs::embedded(data);
+    // OLE2 streams and files attached to a PDF or OneNote section are checked like archive members
+    let (files, container) = if crate::docs::is_ole(data) {
+        (crate::docs::ole_streams(data), ".ole")
+    } else {
+        (crate::docs::embedded(data), if crate::docs::is_pdf(data) { ".pdf" } else { ".one" })
+    };
     if !files.is_empty() {
         let mut found = vec![];
-        let container = if crate::docs::is_pdf(data) { ".pdf" } else { ".one" };
         for (name, bytes) in files {
             if !take(bytes.len() as u64) {
                 break;
@@ -784,15 +790,18 @@ fn scan_packed(path: &Path, shown: &str, sigs: &Sigs, scanner: &mut Scanners, de
     let unpacked = std::fs::create_dir_all(&tmp).ok().and_then(|_| run(std::process::Command::new(&tar).arg("-xf").arg(path).arg("-C").arg(&tmp), 120));
     if let Some(out) = unpacked {
         encrypted(&out);
+        // members get the archive-member checks, so ClamAV's RAR/7z Container rules apply to them
+        let container = ext_of(&path.to_string_lossy());
         for member in walkdir::WalkDir::new(&tmp).into_iter().flatten().filter(|e| e.file_type().is_file()) {
             let m = member.path();
-            let Ok((_, inner)) = check_file(m, sigs, scanner, None, false, &HashSet::new(), depth + 1) else { continue };
-            let rel = m.strip_prefix(&tmp).unwrap_or(m).to_string_lossy().replace('\\', "/");
-            let ms = m.to_string_lossy();
-            for f in inner {
-                let rest = f.path.strip_prefix(ms.as_ref()).unwrap_or("");
-                found.push(finding(f.kind, f.name, format!("{shown} > {rel}{rest}")));
+            if member.metadata().map_or(true, |md| md.len() > MAX_BYTES) {
+                continue;
             }
+            let Ok(data) = std::fs::read(m) else { continue };
+            let rel = m.strip_prefix(&tmp).unwrap_or(m).to_string_lossy().replace('\\', "/");
+            let (mext, ms) = (ext_of(&rel), format!("{shown} > {rel}"));
+            found.extend(member_findings(&data, &mext, &container, &ms, sigs, scanner));
+            found.extend(scan_bytes(&data, &mext, &ms, sigs, scanner, depth + 1));
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);
@@ -958,7 +967,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             }
         } else if PACKED_EXT.contains(&ext.as_str()) {
             found.extend(scan_packed(path, &shown, sigs, scanner, depth));
-        } else if ([".exe", ".pdf", ".one"].contains(&ext.as_str()) || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
+        } else if (CONTAINERS.contains(&ext.as_str()) || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
             if let Ok(map) = File::open(path).and_then(|f| view(&f, sys::can_vanish(path))) {
                 found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
             }
