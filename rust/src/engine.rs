@@ -1014,6 +1014,12 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             }
         }
     }
+    // ClamAV's PUA hashes include Microsoft runtimes (msvcr120 in Epic's signed prerequisite MSI): inside a validly
+    // signed package, "potentially unwanted" members are the publisher's choice, not an attack
+    let pua_member = |f: &Finding| f.path != shown && f.name.starts_with("ClamAV: PUA.");
+    if depth == 0 && found.iter().any(pua_member) && sys::is_signed(path) {
+        found.retain(|f| !pua_member(f));
+    }
     // a password hides the payload from every scanner: a classic way to deliver malware
     if depth == 0 && ENCRYPTED.get() && (in_downloads || sys::from_internet(path)) {
         found.push(finding("suspicious", "Encrypted archive (password-protected) from the internet", &shown));
@@ -1164,6 +1170,21 @@ pub fn quick_dirs() -> [PathBuf; 3] {
     let home = dirs_home();
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.clone());
     [home.join("Downloads"), home.join("Desktop"), appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup")]
+}
+
+/// Where droppers hide programs (Kaspersky's "common malware locations"): programs at most 3 folders deep in
+/// AppData, LocalAppData, ProgramData and Public (`roots`), without Temp (walked whole by the quick scan).
+pub fn dropper_files(roots: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> + Send {
+    let mut skip = skip_dirs();
+    skip.push(std::env::temp_dir());
+    roots.into_iter().flat_map(move |r| {
+        let skip = skip.clone();
+        walkdir::WalkDir::new(r).max_depth(3).into_iter()
+            .filter_entry(move |e| !skip.iter().any(|s| e.path() == s))
+            .flatten()
+            .filter(|e| e.file_type().is_file() && EXEC_EXT.contains(&ext_of(&e.file_name().to_string_lossy()).as_str()))
+            .map(|e| e.into_path())
+    })
 }
 
 pub fn dirs_home() -> PathBuf {

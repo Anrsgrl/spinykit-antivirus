@@ -254,7 +254,8 @@ impl App {
                 let dirs = dirs.iter().filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o))).cloned().collect();
                 let first: std::collections::BTreeSet<PathBuf> = progs.keys().cloned().chain(autostart.iter().cloned())
                     .chain(persist.iter().flat_map(|e| sys::files_in_command(&e.command))).collect();
-                Box::new(first.into_iter().chain(engine::walk(dirs)))
+                let extra: Vec<PathBuf> = engine::dropper_files(dropper_roots()).filter(|p| !first.contains(p)).collect(); // ~100 files
+                Box::new(first.into_iter().chain(engine::walk(dirs)).chain(extra))
             }
             "full" => {
                 self.js("progress", &[json!(0), json!("Listing every file on your disks…")]);
@@ -556,6 +557,12 @@ impl App {
 /// once renamed to something runnable, and the rename is reported too.
 /// Signature files that differ from what the last update wrote: something changed or removed them. The path
 /// names the file but isn't one, so Quarantine can't take our own rules away.
+/// Quick scan's dropper locations; with SPINYKIT_HOME (UI tests) only the test's own APPDATA.
+fn dropper_roots() -> Vec<PathBuf> {
+    let vars: &[&str] = if std::env::var_os("SPINYKIT_HOME").is_some() { &["APPDATA"] } else { &["APPDATA", "LOCALAPPDATA", "ProgramData", "PUBLIC"] };
+    vars.iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
+}
+
 fn sig_findings(sigs: &Sigs) -> Vec<engine::Finding> {
     sigs.changed.iter().map(|n| engine::Finding {
         kind: "suspicious", name: "Spinykit signature files were changed".into(),

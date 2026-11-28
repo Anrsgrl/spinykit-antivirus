@@ -1512,3 +1512,17 @@ fn clam_rule_bisect() {
         for (d, l) in each.iter().take(6) { println!("  {d:?} {}", &l[..l.len().min(400)]); }
     }
 }
+
+#[test]
+fn dropper_locations_list_programs_three_folders_deep() {
+    let t = tmp();
+    let deep = t.0.join(r"a\b\c");
+    std::fs::create_dir_all(&deep).unwrap();
+    for f in [r"x.exe", r"a\y.ps1", r"a\b\z.dll", r"a\b\c\too-deep.exe", r"a\notes.txt"] {
+        std::fs::write(t.0.join(f), b"x").unwrap();
+    }
+    let mut got: Vec<String> = engine::dropper_files(vec![t.0.clone()])
+        .map(|p| p.strip_prefix(&t.0).unwrap().to_string_lossy().into_owned()).collect();
+    got.sort();
+    assert_eq!(got, [r"a\b\z.dll", r"a\y.ps1", r"x.exe"]);
+}
