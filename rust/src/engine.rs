@@ -889,6 +889,9 @@ fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
         && !in_package_dir(&path.to_string_lossy()) { // core-js ships es.array.zip.js
         out.push("Double extension");
     }
+    if SIDELOAD.contains(&name.as_str()) && sideloaded(path) {
+        out.push("Unsigned copy of a Windows DLL next to a signed program (DLL sideloading)");
+    }
     if EXEC_EXT.contains(&ext.as_str()) && ![".dll", ".sys", ".lnk", ".jar"].contains(&ext.as_str()) {
         let web = sys::from_internet(path);
         if (web || (in_downloads && (ext == ".exe" || ext == ".msi"))) && !sys::is_signed(path) {
@@ -896,6 +899,24 @@ fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// Windows DLLs that signed programs load from their own folder first: malware puts its own copy next to a signed
+/// program it brings along (PlugX & co.). Game-mod names (dxgi, d3d11, xinput: ReShade) are left out.
+const SIDELOAD: &[&str] = &["version.dll", "winhttp.dll", "dbghelp.dll", "uxtheme.dll", "cryptbase.dll", "wtsapi32.dll",
+    "dwmapi.dll", "userenv.dll", "secur32.dll", "winmm.dll", "msimg32.dll", "dbgcore.dll", "wininet.dll", "iphlpapi.dll",
+    "dnsapi.dll", "netapi32.dll", "mpr.dll", "cryptsp.dll", "propsys.dll", "profapi.dll", "sspicli.dll", "wldp.dll",
+    "edputil.dll", "oleacc.dll", "winspool.drv"];
+
+/// A SIDELOAD-named DLL outside Program Files/Windows, unsigned, in a folder with a signed program.
+fn sideloaded(dll: &Path) -> bool {
+    let shown = dll.to_string_lossy();
+    if in_protected_dir(&shown) || in_package_dir(&shown) || sys::is_signed(dll) {
+        return false;
+    }
+    let Some(dir) = dll.parent() else { return false };
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .any(|p| ext_of(&p.to_string_lossy()) == ".exe" && sys::is_signed(&p))
 }
 
 /// node_modules, Python site-packages, Cargo's registry: code from package managers, not from a download or email.

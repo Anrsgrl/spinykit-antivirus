@@ -1623,3 +1623,18 @@ fn sideloaded_and_force_installed_extensions() {
     assert!(!sys::forced_from_outside("abc;https://edge.microsoft.com/extensionwebstorebase/v1/crx"));
     assert!(!sys::forced_from_outside("abc")); // a bare id: the browser's own store
 }
+
+#[test]
+fn dll_sideloading_next_to_a_signed_program() {
+    let git = Path::new(r"C:\Program Files\Git\cmd\git.exe"); // small, signed in the file itself
+    if !git.exists() { return }
+    let d = tmp();
+    std::fs::create_dir_all(d.join("app")).unwrap();
+    std::fs::create_dir_all(d.join("lone")).unwrap();
+    std::fs::copy(git, d.join("app/updater.exe")).unwrap();
+    std::fs::write(d.join("app/version.dll"), b"MZ not signed").unwrap();
+    std::fs::write(d.join("app/helper.dll"), b"MZ not signed").unwrap(); // not a Windows DLL name
+    std::fs::write(d.join("lone/version.dll"), b"MZ not signed").unwrap(); // no signed program beside it
+    let sl: Vec<_> = run(&d, &sigs(None), None, &HashSet::new()).into_iter().filter(|f| f.1.contains("sideloading")).collect();
+    assert_eq!(sl, [t("suspicious", "Unsigned copy of a Windows DLL next to a signed program (DLL sideloading)", "app/version.dll")]);
+}
