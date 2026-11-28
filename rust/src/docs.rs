@@ -475,6 +475,34 @@ pub fn ole_streams(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+pub const XLM_EXEC: &str = "Document: Excel 4.0 macro runs commands";
+
+/// Excel 4.0 macros in a BIFF8 Workbook stream: a BOUNDSHEET of type macro sheet, and FORMULA records calling
+/// EXEC/CALL/REGISTER (ptgFuncVar 0x22/0x42/0x62 + argc + function 110/150/149) or naming URLDownloadToFile.
+fn xls_xlm(wb: &[u8]) -> Vec<String> {
+    let (mut p, mut sheet, mut hidden, mut calls) = (0, false, false, false);
+    while p + 4 <= wb.len() {
+        let (t, n) = (u16::from_le_bytes([wb[p], wb[p + 1]]), u16::from_le_bytes([wb[p + 2], wb[p + 3]]) as usize);
+        let body = &wb[p + 4..(p + 4 + n).min(wb.len())];
+        match t {
+            0x85 if body.len() >= 6 && body[5] == 1 => { sheet = true; hidden |= body[4] & 3 == 2 }
+            0x06 if body.len() > 22 => calls |= body[22..].windows(4).any(|w| matches!(w[0], 0x22 | 0x42 | 0x62) && [110, 150, 149].contains(&(u16::from_le_bytes([w[2], w[3]]) & 0x7fff))),
+            _ => {}
+        }
+        p += 4 + n;
+    }
+    let text = String::from_utf8_lossy(wb).to_lowercase();
+    if !sheet {
+        vec![]
+    } else if calls || text.contains("urldownloadtofile") {
+        vec![XLM_EXEC.into()]
+    } else if hidden || text.contains("auto_open") {
+        vec!["Suspicious document: hidden or auto-run Excel 4.0 macro sheet".into()]
+    } else {
+        vec![MACROS.into()]
+    }
+}
+
 fn has_vba(data: &[u8]) -> bool {
     find(data, &utf16("_VBA_PROJECT")).is_some() || has(data, "_VBA_PROJECT") || find(data, b"\x00Attribut").is_some()
 }
@@ -503,7 +531,10 @@ pub fn check(data: &[u8]) -> Vec<String> {
     } else if data.starts_with(LNK) {
         lnk(data)
     } else if data.starts_with(OLE) {
-        if !has_vba(data) {
+        let xlm: Vec<String> = ole_streams(data).iter().filter(|s| s.0 == "Workbook" || s.0 == "Book").flat_map(|s| xls_xlm(&s.1)).collect();
+        if !xlm.is_empty() {
+            xlm
+        } else if !has_vba(data) {
             vec![]
         } else if vba_autorun(data) {
             vec![AUTORUN_MACRO.into()]
@@ -691,6 +722,20 @@ pub mod tests {
         assert_eq!(ole_streams(&f), [("SummaryInformation".to_string(), b"summary".to_vec()), ("Data".into(), big), ("WordDocument".into(), vec![7; 100])]);
         assert_eq!(ole_name(&[0x4840, 0x3800 + 10 + (11 << 6), 0x4800 + 12]), "!ABC"); // MSI table names
         assert!(ole_streams(&f[..600]).len() < 3); // cut short: no panic
+    }
+
+    #[test]
+    fn excel4_macro_sheets() {
+        let rec = |t: u16, body: &[u8]| [&t.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat();
+        // BOUNDSHEET: position, very hidden (2), macro sheet (1), name
+        let sheet = |dt: u8| rec(0x85, &[0, 0, 0, 0, 2, dt, 2, 0, b'M', b'1']);
+        let mut exec = vec![0u8; 22]; // FORMULA header, then rgce: ptgStr "calc", ptgFuncVar EXEC
+        exec.extend([0x17, 4, 0, b'c', b'a', b'l', b'c', 0x42, 1, 110, 0]);
+        let xls = |recs: Vec<Vec<u8>>| cfb(&[("Workbook", &recs.concat())]);
+        assert_eq!(check(&xls(vec![sheet(1), rec(0x06, &exec)])), [XLM_EXEC]);
+        assert_eq!(check(&xls(vec![sheet(1)])), ["Suspicious document: hidden or auto-run Excel 4.0 macro sheet"]);
+        // a plain worksheet with the same formula bytes stays clean
+        assert!(check(&xls(vec![sheet(0), rec(0x06, &exec)])).is_empty());
     }
 
     pub fn zlib(data: &[u8]) -> Vec<u8> {
