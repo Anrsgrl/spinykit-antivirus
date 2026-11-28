@@ -26,9 +26,10 @@ pub const EXEC_EXT: &[&str] = &[".exe", ".dll", ".msi", ".scr", ".com", ".pif", 
 const LAUNCH_EXT: &[&str] = &[".exe", ".msi", ".scr", ".com", ".pif", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".jar", ".lnk"];
 const DOC_EXT: &[&str] = &[".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".jpg", ".jpeg", ".png", ".gif", ".mp3", ".mp4", ".zip", ".rar"];
 const ARCHIVE_EXT: &[&str] = &[".zip", ".jar", ".apk"];
-const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotm", ".xltm"];
+const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".pptx", ".pptm", ".dotm", ".xltm"];
 // opened in memory by scan_bytes: appended archives, PDF/OneNote attachments, OLE2 streams
-const CONTAINERS: &[&str] = &[".exe", ".pdf", ".one", ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot", ".msi", ".msp", ".msg", ".pub", ".vsd"];
+const CONTAINERS: &[&str] = &[".exe", ".pdf", ".one", ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot", ".msi", ".msp", ".msg", ".pub", ".vsd",
+                            ".rtf", ".html", ".htm", ".svg"];
 // bsdtar 3.8 (System32 tar.exe) reads all of these; .img is usually an ISO. It can't read .vhd, .msi or .arj.
 const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
                               ".zst", ".tzst", ".cpio", ".xar"];
@@ -593,7 +594,11 @@ fn clam_type(ext: &str) -> &'static str {
     match ext {
         ".zip" | ".jar" | ".apk" => "CL_TYPE_ZIP",
         ".docx" | ".docm" | ".dotm" => "CL_TYPE_OOXML_WORD",
-        ".xlsx" | ".xlsm" | ".xltm" => "CL_TYPE_OOXML_XL",
+        ".xlsx" | ".xlsm" | ".xltm" | ".xlsb" => "CL_TYPE_OOXML_XL",
+        ".rtf" => "CL_TYPE_RTF",
+        ".html" => "CL_TYPE_HTML",
+        ".iso" | ".img" => "CL_TYPE_ISO9660",
+        ".udf" => "CL_TYPE_UDF",
         ".pptx" | ".pptm" => "CL_TYPE_OOXML_PPT",
         ".pdf" => "CL_TYPE_PDF",
         ".ole" => "CL_TYPE_MSOLE2",
@@ -673,12 +678,8 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
         let _ = std::fs::remove_file(&tmp);
         return found;
     }
-    // OLE2 streams and files attached to a PDF or OneNote section are checked like archive members
-    let (files, container) = if crate::docs::is_ole(data) {
-        (crate::docs::ole_streams(data), ".ole")
-    } else {
-        (crate::docs::embedded(data), if crate::docs::is_pdf(data) { ".pdf" } else { ".one" })
-    };
+    // OLE2 streams, document attachments, smuggled payloads, UDF files: checked like archive members
+    let (container, files) = crate::docs::embedded(data);
     if !files.is_empty() {
         let mut found = vec![];
         for (name, bytes) in files {
@@ -722,14 +723,19 @@ fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, sc
     let Ok(mut z) = zip::ZipArchive::new(src) else { return found };
     if OFFICE_X.contains(&ext) {
         let vba = z.file_names().flatten().find(|n| n.to_lowercase().ends_with("vbaproject.bin")).map(String::from);
-        if let Some(n) = vba {
-            let mut bin = vec![];
-            let _ = z.by_name(&n).map(|m| m.take(MAX_BYTES).read_to_end(&mut bin));
-            if crate::docs::vba_autorun(&bin) {
-                found.push(finding("threat", crate::docs::AUTORUN_MACRO, shown_base));
-            } else {
-                found.push(finding("suspicious", "Office file with macros", shown_base));
-            }
+        // Excel 4.0 macro sheets: xl/macrosheets/sheet1.xml (xlsm) or .bin (xlsb)
+        let xlm: Vec<String> = z.file_names().flatten().filter(|n| n.to_lowercase().starts_with("xl/macrosheets/")).map(String::from).collect();
+        let mut read = |n: &str| { let mut b = vec![]; let _ = z.by_name(n).map(|m| m.take(MAX_BYTES).read_to_end(&mut b)); b };
+        let vba_runs = vba.as_ref().is_some_and(|n| crate::docs::vba_autorun(&read(n)));
+        let xlm_runs = xlm.iter().any(|n| crate::docs::xlm_part_runs(&read(n)));
+        if vba_runs {
+            found.push(finding("threat", crate::docs::AUTORUN_MACRO, shown_base));
+        }
+        if xlm_runs {
+            found.push(finding("threat", crate::docs::XLM_EXEC, shown_base));
+        }
+        if !vba_runs && !xlm_runs && (vba.is_some() || !xlm.is_empty()) {
+            found.push(finding("suspicious", "Office file with macros", shown_base));
         }
     }
     for i in 0..z.len() {
@@ -789,6 +795,15 @@ pub fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::O
 /// rar/7z/iso/cab/tar: lists sizes first (zip-bomb guard), unpacks into a temp folder inside our data folder
 /// (full scans skip it), scans the members like normal files and deletes the folder.
 fn scan_packed(path: &Path, shown: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+    // a UDF-only disk image: bsdtar can't read it, so our own reader lists its files
+    let mut head = vec![];
+    let _ = File::open(path).and_then(|f| f.take(64 << 10).read_to_end(&mut head));
+    if crate::docs::is_udf(&head) {
+        return match std::fs::metadata(path) {
+            Ok(m) if m.len() <= MAX_BYTES => std::fs::read(path).map(|d| scan_bytes(&d, ".udf", shown, sigs, scanner, depth)).unwrap_or_default(),
+            _ => vec![],
+        };
+    }
     let tar = tar_exe();
     // bsdtar says so on stderr: "Encryption is not supported", "Reading encrypted data ...", "... passphrase"
     let encrypted = |o: &std::process::Output| {

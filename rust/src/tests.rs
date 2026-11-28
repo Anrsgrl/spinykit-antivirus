@@ -109,7 +109,7 @@ fn document_exploits() {
     assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
         t("threat", "Document: Auto-run macro runs commands", "order.docm"),
         t("threat", "Document: PDF runs JavaScript on open", "invoice.pdf"),
-        t("threat", "Document: RTF Equation Editor exploit (CVE-2017-11882 family)", "cv.rtf"),
+        t("threat", "Document: RTF Equation Editor exploit (CVE-2017-11882 / CVE-2018-0802)", "cv.rtf"),
     ]);
 }
 
@@ -1286,6 +1286,43 @@ fn seven_zip_members_get_container_signatures() {
     let mut s = sigs(None);
     s.member = Some(yara_x::compile(rule.as_str()).unwrap());
     assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Arc.Test-1", "p.7z > m.bin")]);
+}
+
+#[test]
+fn excel4_macro_sheets_in_xlsm_and_xlsb() {
+    let d = tmp();
+    let sheet = b"<?xml version=\"1.0\"?><xm:macrosheet><sheetData><row><c r=\"A1\"><f>EXEC(\"calc.exe\")</f></c></row></sheetData></xm:macrosheet>";
+    std::fs::write(d.join("a.xlsm"), zip_bytes(&[("xl/workbook.xml", b"<workbook/>"), ("xl/macrosheets/sheet1.xml", sheet)])).unwrap();
+    // xlsb: binary formula, ptgFuncVar REGISTER
+    std::fs::write(d.join("b.xlsb"), zip_bytes(&[("xl/macrosheets/sheet1.bin", &[0, 0, 0x42, 4, 149, 0, 0])])).unwrap();
+    std::fs::write(d.join("c.xlsm"), zip_bytes(&[("xl/macrosheets/sheet1.xml", b"<?xml version=\"1.0\"?><xm:macrosheet><f>SUM(A1:A3)</f></xm:macrosheet>")])).unwrap();
+    // an ordinary workbook with formulas stays clean
+    std::fs::write(d.join("d.xlsx"), zip_bytes(&[("xl/worksheets/sheet1.xml", b"<worksheet><c><f>SUM(A1:A3)</f></c></worksheet>")])).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
+        t("suspicious", "Office file with macros", "c.xlsm"),
+        t("threat", crate::docs::XLM_EXEC, "a.xlsm"),
+        t("threat", crate::docs::XLM_EXEC, "b.xlsb"),
+    ]);
+}
+
+#[test]
+fn rtf_html_and_udf_members_are_scanned() {
+    use crate::docs::tests::{package, rtf_object, smuggling_page, udf};
+    let d = tmp();
+    std::fs::write(d.join("a.rtf"), rtf_object("Package", &package("notes.txt", BAD), "\n")).unwrap();
+    let mut payload = BAD.to_vec();
+    payload.resize(600, b' '); // smuggled payloads are 512+ bytes
+    std::fs::write(d.join("b.html"), smuggling_page(&payload)).unwrap();
+    std::fs::write(d.join("c.iso"), udf(&[("bad.bin", BAD)], &[("readme.txt", b"hello")])).unwrap();
+    std::fs::write(d.join("clean.iso"), udf(&[("readme.txt", b"hello")], &[("setup.txt", b"run setup")])).unwrap();
+    let mut s = sigs(None);
+    s.known.insert(&hex::encode(Sha256::digest(&payload)), "Test-Smuggled");
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [
+        t("suspicious", "Suspicious document: HTML page builds a download from embedded data", "b.html"),
+        t("threat", "Test-Bad", "a.rtf > notes.txt"),
+        t("threat", "Test-Bad", "c.iso > bad.bin"),
+        t("threat", "Test-Smuggled", "b.html > smuggled1.bin"),
+    ]);
 }
 
 #[test]
