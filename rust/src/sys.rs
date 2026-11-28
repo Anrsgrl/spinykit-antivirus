@@ -687,6 +687,13 @@ pub fn persistence_registry() -> Vec<Persist> {
             }
         }
     }
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    for profile in std::fs::read_dir(roaming.join(r"Mozilla\Firefox\Profiles")).into_iter().flatten().flatten().map(|d| d.path()) {
+        let Ok(v) = std::fs::read_to_string(profile.join("extensions.json")).map(|t| serde_json::from_str(&t).unwrap_or_default()) else { continue };
+        for p in firefox_extensions(&format!("Firefox {}", profile.file_name().unwrap_or_default().to_string_lossy()), &v, &bad) {
+            add(p.source, p.command, p.alarm);
+        }
+    }
     // ClickFix: a fake "verify you are human" page tells the user to paste a command into Win+R; Windows keeps it
     let mru = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
     for n in reg_names(false, mru).into_iter().filter(|n| n != "MRUList") {
@@ -722,6 +729,17 @@ pub fn sideloaded_extensions(profile: &str, prefs: &serde_json::Value, bad: &std
         let name = e.pointer("/manifest/name").and_then(|n| n.as_str()).or(bad.get(id).map(String::as_str)).unwrap_or(id);
         let path = e["path"].as_str().unwrap_or_default().to_string();
         Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: path, alarm: Some((kind, why)) })
+    }).collect()
+}
+
+/// Add-ons in a Firefox profile's extensions.json that are on the known-bad list.
+pub fn firefox_extensions(profile: &str, json: &serde_json::Value, bad: &std::collections::HashMap<String, String>) -> Vec<Persist> {
+    json["addons"].as_array().into_iter().flatten().filter_map(|a| {
+        let id = a["id"].as_str()?;
+        let listed = bad.get(id)?;
+        let name = a.pointer("/defaultLocale/name").and_then(|n| n.as_str()).unwrap_or(listed);
+        Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: a["path"].as_str().unwrap_or_default().into(),
+                       alarm: Some(("threat", "Known malicious browser extension (remove it in the browser)")) })
     }).collect()
 }
 

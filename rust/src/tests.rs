@@ -1608,8 +1608,16 @@ fn sideloaded_and_force_installed_extensions() {
     let csv = "browser_extension,browser_extension_id_wildcard,browser_extension_id,metadata_category,metadata_type,x\n\
                \"Coupons, Deals\",\"*x*\",aaaabbbbccccddddeeeeffffgggghhhh,malware,malicious,\n\
                Wallet,*y*,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,cryptocurrency,sensitive,\n\
-               FF,*z*,addon@example.com,malware,malicious,\n";
-    assert_eq!(crate::update::bad_extensions(csv), ["aaaabbbbccccddddeeeeffffgggghhhh\tCoupons, Deals"]);
+               FF,*z*,addon@example.com,malware,malicious,\n\
+               Junk,*j*,N/A,malware,malicious,\n";
+    let list = crate::update::bad_extensions(csv);
+    assert_eq!(list, ["aaaabbbbccccddddeeeeffffgggghhhh\tCoupons, Deals", "addon@example.com\tFF"]);
+    // Firefox: extensions.json add-ons on the list
+    let bad = std::collections::HashMap::from([("addon@example.com".to_string(), "FF".to_string())]);
+    let ff = serde_json::json!({"addons": [{"id": "addon@example.com", "defaultLocale": {"name": "Tracker"}}, {"id": "ublock0@raymondhill.net"}]});
+    let got = sys::firefox_extensions("Firefox p", &ff, &bad);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].source.contains("Tracker (addon@example.com)") && got[0].alarm.unwrap().0 == "threat");
     assert!(sys::forced_from_outside("abc;https://evil.example/update.xml"));
     assert!(!sys::forced_from_outside("abc;https://clients2.google.com/service/update2/crx"));
     assert!(!sys::forced_from_outside("abc;https://edge.microsoft.com/extensionwebstorebase/v1/crx"));

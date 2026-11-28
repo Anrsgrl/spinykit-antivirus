@@ -134,11 +134,12 @@ pub fn bad_extensions(csv: &str) -> Vec<String> {
         let f = fields(l);
         let (name, id, kind) = (f.first()?, f.get(2)?, f.get(4)?);
         let chromium = id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
-        (chromium && ["malicious", "compromised", "phishing", "deceptive"].contains(&kind.as_str()))
+        let firefox = (id.contains('@') || (id.starts_with('{') && id.ends_with('}'))) && !id.contains([' ', '*', '\t']);
+        ((chromium || firefox) && ["malicious", "compromised", "phishing", "deceptive"].contains(&kind.as_str()))
             .then(|| format!("{id}\t{}", name.replace(['\t', '\n'], " ")))
     }).collect();
     out.sort();
-    out.dedup_by(|a, b| a[..32] == b[..32]);
+    out.dedup_by(|a, b| a.split('\t').next() == b.split('\t').next());
     out
 }
 
