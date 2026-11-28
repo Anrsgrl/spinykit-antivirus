@@ -419,7 +419,8 @@
   // Memory, registry, hosts-file and certificate findings are not a file Quarantine/Ignore could act on, and a bad
   // command line is the fault of its caller, not of the host program (often powershell.exe or cmd.exe).
   const isFile = (name, path) => !/^(HK(CU|LM)\\|Certificate )| line \d+$/.test(path)
-    && !/^(Memory |Injected code|Module changed|Program file deleted)/.test(name) && !name.includes('(command line: ');
+    && !/^(Memory |Injected code|Module changed|Program file deleted)/.test(name) && !name.includes('(command line: ')
+    && !name.includes('(typed in PowerShell: ') && !path.startsWith('Run box history'); // a command, not the history file
 
   // A log row for a finding, with Quarantine / Ignore when they can work.
   function findingRow(kind, name, path, tag) {
@@ -584,7 +585,7 @@
   // about the files that were handled.
   async function noteAct(items, how) {
     const files = new Set(), errors = [];
-    for (const n of items.filter(n => n.kind !== 'info' && n.path)) {
+    for (const n of items.filter(n => n.kind !== 'info' && n.path && isFile(n.name, n.path))) {
       const file = n.path.split(' > ')[0];
       if (files.has(file)) continue;
       const res = how === 'q' ? await api().quarantine(n.path, n.name) : await api().ignore(n.path);
