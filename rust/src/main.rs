@@ -531,7 +531,6 @@ impl App {
                 let mut found = engine::drive_findings(&root);
                 let files: Vec<PathBuf> = engine::drive_files(&root).collect();
                 // with ClamAV's body rules in a child process, so their ~1 GB is gone once the drive is checked
-                // shortcut: the child checks files one by one (no worker threads); parallelize check_mode if big drives drag
                 let deep = update::has_body_rules(&data_dir())
                     .then(|| deep_check(&files.iter().map(|p| (p.clone(), false)).collect::<Vec<_>>())).flatten();
                 match deep {
@@ -610,13 +609,24 @@ fn decoy_dirs() -> Vec<PathBuf> {
 /// them with every signature set, ClamAV's body rules included, prints [[path, sha256, [[kind, name, path]...]]...].
 fn check_mode() {
     let sigs = update::load_sigs(&data_dir(), true);
-    let mut scanner = engine::Scanners::new(&sigs);
     let ignored = store::load_ignore(&data_dir().join("ignore.json"));
-    let out: Vec<Value> = std::io::stdin().lines().map_while(Result::ok).filter(|l| l.len() > 1).filter_map(|l| {
-        let (dl, p) = l.split_at(1);
-        let (entry, found) = engine::check_file(std::path::Path::new(p), &sigs, &mut scanner, None, dl == "1", &ignored, 0).ok()?;
-        Some(json!([p, entry.sha256, found.iter().map(|f| json!([f.kind, f.name, f.path])).collect::<Vec<_>>()]))
-    }).collect();
+    let lines: Vec<String> = std::io::stdin().lines().map_while(Result::ok).filter(|l| l.len() > 1).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // the scan's workers, one Scanners each; rows come back in any order (deep_check keys them by path)
+    let out: Vec<Value> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..engine::workers().min(lines.len())).map(|_| s.spawn(|| {
+            let mut scanner = engine::Scanners::new(&sigs);
+            let mut rows = vec![];
+            while let Some(l) = lines.get(next.fetch_add(1, Relaxed)) {
+                let (dl, p) = l.split_at(1);
+                if let Ok((entry, found)) = engine::check_file(std::path::Path::new(p), &sigs, &mut scanner, None, dl == "1", &ignored, 0) {
+                    rows.push(json!([p, entry.sha256, found.iter().map(|f| json!([f.kind, f.name, f.path])).collect::<Vec<_>>()]));
+                }
+            }
+            rows
+        })).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
     println!("{}", json!(out));
 }
 
