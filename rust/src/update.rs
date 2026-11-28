@@ -255,7 +255,7 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     }
     let clam = Clam::open(&folder).ok();
     let ver = format!("{}|{}", meta["rules"].as_str().unwrap_or(""), if clam.is_some() { meta["clam"].as_str().unwrap_or("") } else { "" });
-    let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b2"; // b2: behaviour.yar + normalized-text rules version, bump on change // cached hits from a lighter scan don't count
+    let ver = if !deep.is_empty() { ver + "|deep" } else { ver } + "|b3"; // b3: behaviour.yar + normalized-text rules version, bump on change // cached hits from a lighter scan don't count
     let (norm, member) = if deep.is_empty() { (None, None) } else { (load("text.yrx"), load("member.yrx")) };
     Sigs { known, rules, deep, norm, member, clam, ver }
 }

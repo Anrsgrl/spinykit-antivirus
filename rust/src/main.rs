@@ -6,6 +6,7 @@
 mod clamyara;
 mod docs;
 mod engine;
+mod mail;
 mod script;
 mod store;
 mod sys;

@@ -599,6 +599,9 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
     if depth >= MAX_DEPTH {
         return vec![];
     }
+    if crate::mail::is_mail(data, ext) {
+        return scan_mail(data, shown, sigs, scanner, depth);
+    }
     if ARCHIVE_EXT.contains(&ext) || OFFICE_X.contains(&ext) {
         return scan_zip(Cursor::new(data), shown, ext, sigs, scanner, depth);
     }
@@ -615,6 +618,24 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
         Some((at, kind)) if ext == ".exe" => scan_bytes(&data[at..], kind, shown, sigs, scanner, depth),
         _ => vec![],
     }
+}
+
+/// Every part of a mail (attachments, bodies) checked like an archive member: "x.eml > invoice.exe". Parts with no
+/// file name are named by type ("part2.html"), so their own checks (HTML signatures, scripts) apply.
+fn scan_mail(data: &[u8], shown_base: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
+    let mut found = vec![];
+    for (i, p) in crate::mail::parts(data).into_iter().enumerate() {
+        if p.body.len() as u64 > MAX_BYTES || !take(p.body.len() as u64) {
+            continue;
+        }
+        let kind = match p.ctype.as_str() { "text/html" => ".html", "text/plain" => ".txt", _ => "" };
+        let name = p.name.unwrap_or_else(|| format!("part{}{kind}", i + 1));
+        let shown = format!("{shown_base} > {name}");
+        let mext = ext_of(&name);
+        found.extend(member_findings(&p.body, &mext, &shown, sigs, scanner));
+        found.extend(scan_bytes(&p.body, &mext, &shown, sigs, scanner, depth + 1));
+    }
+    found
 }
 
 /// Checks every member of a zip/jar/apk in memory (and zips inside it), and flags Office files with macros.
@@ -888,7 +909,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             }
         } else if PACKED_EXT.contains(&ext.as_str()) {
             found.extend(scan_packed(path, &shown, sigs, scanner, depth));
-        } else if ext == ".exe" && entry.size <= MAX_BYTES {
+        } else if (ext == ".exe" || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
             if let Ok(map) = File::open(path).and_then(|f| view(&f, sys::can_vanish(path))) {
                 found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
             }
