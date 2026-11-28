@@ -112,21 +112,31 @@ pub fn update_clam(dir: &Path) -> io::Result<(String, String, usize)> {
 }
 
 /// Downloads the hash list, YARA Forge core/extended rules and ClamAV, validates them, then swaps them in atomically.
+/// Every SHA-256 (64 hex digits) in a hash list or CSV, lowercase.
+fn sha256_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit()).filter(|h| h.len() == 64).map(str::to_lowercase).collect()
+}
+
 pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     let e = |x: io::Error| x.to_string();
     std::fs::create_dir_all(dir).map_err(e)?;
     let mut hashes = std::collections::BTreeSet::from([EICAR.to_string()]);
     for url in HASH_URLS {
-        let text = String::from_utf8_lossy(&fetch(url, None).map_err(e)?).to_lowercase();
-        hashes.extend(text.split_whitespace().filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())).map(String::from));
+        hashes.extend(sha256_tokens(&String::from_utf8_lossy(&fetch(url, None).map_err(e)?)));
     }
     if hashes.len() < 10_000 {
         return Err(format!("Hash list looks broken ({} entries), kept the old one", hashes.len()));
     }
+    // MalwareBazaar's export of the newest samples, when the owner saved a free abuse.ch Auth-Key; best effort
+    if let Some(key) = read_json(&dir.join("settings.json"))["abuse_key"].as_str().filter(|k| !k.is_empty()) {
+        if let Ok(csv) = fetch(&format!("https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv"), None) {
+            hashes.extend(sha256_tokens(&String::from_utf8_lossy(&csv)));
+        } // an error message would carry the URL, so the key: not passed on
+    }
     // the source drops older entries over time; malware stays malware, so keep what we had (capped for RAM)
     let old = std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_default();
     let room = 400_000usize.saturating_sub(hashes.len());
-    hashes.extend(old.split_whitespace().filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())).map(String::from).take(room));
+    hashes.extend(sha256_tokens(&old).into_iter().take(room));
 
     let release: Value = serde_json::from_slice(&fetch(YARA_RELEASE, None).map_err(e)?).map_err(|x| x.to_string())?;
     let forge = |package: &str| -> Result<(yara_x::Rules, usize), String> {
@@ -315,5 +325,16 @@ mod seal_tests {
         assert_eq!(yara_x::Scanner::new(&back).scan(b"xx EVIL_MARKER_STRING").unwrap().matching_rules().count(), 1);
         // files written before sealing still load
         assert!(yara_x::Rules::deserialize(super::unseal(rules.serialize().unwrap())).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod hash_list_tests {
+    #[test]
+    fn sha256_from_lists_and_csv() {
+        let a = "a".repeat(64);
+        let csv = format!("# header\n\"2026-11-28 10:00:00\",\"{}\",\"{}\",\"{}\"\n", "B".repeat(64), "c".repeat(32), "d".repeat(40));
+        assert_eq!(super::sha256_tokens(&format!("{a}\n{a}f\n")), [a.clone()]); // 65 digits: not a SHA-256
+        assert_eq!(super::sha256_tokens(&csv), ["b".repeat(64)]);
     }
 }

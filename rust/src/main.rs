@@ -124,7 +124,8 @@ impl App {
             "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
             "deep": if update::has_body_rules(&data_dir()) { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
-            "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0 || sigs.rules.is_none(), // no rules (deleted, quarantined): fetch again
+            "release": meta["rules"], "updated": updated, "stale": (now() - updated > 86400.0 || sigs.rules.is_none()) && std::env::var_os("SPINY_NO_UPDATE").is_none(), // env: UI tests
+            "abuse_key": s["abuse_key"].as_str().is_some_and(|k| !k.is_empty()), // only whether one is set // no rules (deleted, quarantined): fetch again
             "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
             "windows": true,
             "due": s["daily"].as_bool().unwrap_or(false) && now() - s["last_quick"].as_f64().unwrap_or(0.0) > 86400.0,
@@ -149,6 +150,13 @@ impl App {
                     }
                     _ => {}
                 }
+                Value::Null
+            }
+            "set_abuse_key" => {
+                // stored only in the local settings file, used by the update to fetch MalwareBazaar's hash export
+                let key: String = arg(0).trim().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                self.settings.lock().unwrap()["abuse_key"] = json!(key);
+                self.save();
                 Value::Null
             }
             "update" => {

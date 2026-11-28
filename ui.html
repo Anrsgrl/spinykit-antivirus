@@ -252,6 +252,8 @@
       <label class="toggle" id="autoWrap" title="Open minimized when you sign in, so real-time watching keeps running"><input type="checkbox" id="autostart"><span class="switch"></span>Start with Windows</label>
     </div>
     <p class="hint">Cloud check sends only SHA-1 hashes of programs to CIRCL, never the files.</p>
+    <p class="hint"><label>abuse.ch Auth-Key (optional, free at auth.abuse.ch) adds MalwareBazaar's newest malware hashes at each update:
+      <input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="not set" style="width: 16em"></label></p>
     <div class="progress"><div class="prow"><div class="track"><i></i></div><button class="stop" id="stop">Stop</button></div><div class="now" id="now"></div></div>
     <div class="stats">
       <div class="stat"><span>Signatures</span><b id="sigs">–</b><small id="rules">loading…</small></div>
@@ -404,6 +406,7 @@
     $('updTag').textContent = ago(info.updated);
     $('qCount').textContent = info.quarantined;
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).checked = info[k];
+    $('abuseKey').placeholder = info.abuse_key ? 'saved (type to replace)' : 'not set';
     $('autoWrap').style.display = info.windows ? '' : 'none';
     showRealtime(info.realtime);
   }
@@ -613,6 +616,7 @@
     $('nClear').onclick = async () => { await api().notes_remove(null); loadNotes(); };
     ui.notes = loadNotes;
     loadNotes();
+    $('abuseKey').onchange = e => { api().set_abuse_key(e.target.value); e.target.value = ''; e.target.placeholder = 'saved (type to replace)'; };
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
