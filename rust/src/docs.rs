@@ -302,12 +302,8 @@ fn onenote_files(data: &[u8]) -> Vec<(String, Vec<u8>)> {
         if body.is_empty() {
             continue;
         }
-        let l = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_lowercase();
-        let ext = if body.starts_with(b"MZ") { "exe" } else if body.starts_with(b"PK\x03\x04") { "zip" } else if body.starts_with(b"%PDF") { "pdf" }
-            else if l.contains("<hta:") || l.contains("<script") { "hta" } else if l.contains("@echo") || l.contains("cmd /c") { "bat" }
-            else if l.contains("createobject") || l.contains("wscript") { "vbs" } else { "bin" };
         left -= body.len();
-        out.push((format!("embedded{}.{ext}", out.len() + 1), body.to_vec()));
+        out.push((format!("embedded{}.{}", out.len() + 1, guess_ext(body)), body.to_vec()));
         if left == 0 {
             break;
         }
@@ -315,15 +311,317 @@ fn onenote_files(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Files inside a PDF or OneNote document, scanned like archive members.
-pub fn embedded(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-    if is_pdf(data) {
-        pdf_parts(data).files
-    } else if data.starts_with(ONENOTE) {
-        onenote_files(data)
+/// An extension for a nameless embedded file, from what it holds, so the matching checks run on it.
+fn guess_ext(body: &[u8]) -> &'static str {
+    let l = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_lowercase();
+    let magic: [(&[u8], &str); 8] = [(b"MZ", "exe"), (b"PK\x03\x04", "zip"), (b"%PDF", "pdf"), (OLE, "doc"), (b"Rar!", "rar"),
+                                     (b"7z\xbc\xaf\x27\x1c", "7z"), (LNK, "lnk"), (b"{\\rt", "rtf")];
+    if let Some((_, e)) = magic.iter().find(|(m, _)| body.starts_with(m)) {
+        e
+    } else if body.get(0x8001..0x8006) == Some(b"CD001") || is_udf(body) {
+        "iso"
+    } else if l.contains("<hta:") || l.contains("<script") {
+        "hta"
+    } else if l.contains("@echo") || l.contains("cmd /c") {
+        "bat"
+    } else if l.contains("createobject") || l.contains("wscript") {
+        "vbs"
     } else {
-        vec![]
+        "bin"
     }
+}
+
+/// Files inside a document or disk image, scanned like archive members, with the container's extension for
+/// ClamAV's Container rules: OLE2 streams, PDF/OneNote/RTF attachments, payloads an HTML page smuggles, UDF files.
+pub fn embedded(data: &[u8]) -> (&'static str, Vec<(String, Vec<u8>)>) {
+    if is_ole(data) {
+        (".ole", ole_streams(data))
+    } else if is_pdf(data) {
+        (".pdf", pdf_parts(data).files)
+    } else if data.starts_with(ONENOTE) {
+        (".one", onenote_files(data))
+    } else if data.starts_with(b"{\\rt") {
+        (".rtf", rtf_objects(data).0.into_iter().enumerate().filter_map(|(i, o)| ole1(&o, i + 1)).map(|o| (o.1, o.2)).collect())
+    } else if is_udf(data) {
+        (".udf", udf_files(data))
+    } else {
+        (".html", smuggled(data))
+    }
+}
+
+// --- RTF objects ------------------------------------------------------------------------
+
+/// Every `\objdata` blob hex-decoded as Word reads it: whitespace, control words and `{...}` groups inside the hex
+/// are skipped. Also whether anything but whitespace had to be skipped (exploit kits pad the hex to dodge scanners).
+fn rtf_objects(data: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    let (mut out, mut junk, mut from, mut left) = (vec![], false, 0, PDF_BUDGET);
+    while let Some(at) = find_at(data, b"\\objdata", from) {
+        let (mut i, mut bytes, mut half) = (at + 8, vec![], None::<u8>);
+        while i < data.len() && bytes.len() < left {
+            let c = data[i];
+            match c {
+                b'}' => break,
+                b'{' => {
+                    junk = true;
+                    let mut depth = 0;
+                    while i < data.len() {
+                        depth += match data[i] { b'{' => 1, b'}' => -1, _ => 0 };
+                        i += 1;
+                        if depth == 0 { break }
+                    }
+                    continue;
+                }
+                b'\\' => {
+                    // a control word (\par, \bin0, \'41...) or symbol: not part of the hex
+                    junk = true;
+                    i += 1;
+                    let word = data[i..].iter().take_while(|b| b.is_ascii_alphabetic()).count();
+                    i += word.max(1);
+                    i += data[i.min(data.len())..].iter().take_while(|b| b.is_ascii_digit() || **b == b'-').count();
+                    if data.get(i) == Some(&b' ') { i += 1 }
+                    continue;
+                }
+                _ if c.is_ascii_whitespace() => {}
+                _ => match (c as char).to_digit(16) {
+                    Some(v) => match half.take() {
+                        Some(h) => bytes.push(h << 4 | v as u8),
+                        None => half = Some(v as u8),
+                    },
+                    None => junk = true,
+                },
+            }
+            i += 1;
+        }
+        from = i;
+        if !bytes.is_empty() {
+            left -= bytes.len();
+            out.push(bytes);
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    (out, junk)
+}
+
+/// An OLE1 embedded object (MS-OLEDS ObjectHeader + NativeData): (class, member name, native data). A Package
+/// object's native data is a file with its name; others are usually an OLE2 file.
+fn ole1(b: &[u8], n: usize) -> Option<(String, String, Vec<u8>)> {
+    let u32at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let cstr = |o: usize, len: usize| b.get(o..o + len).map(|s| String::from_utf8_lossy(s).trim_end_matches('\0').to_string());
+    if u32at(4)? != 2 {
+        return None; // linked, not embedded
+    }
+    let mut p = 8;
+    let class = cstr(p + 4, u32at(p)?)?;
+    p += 4 + u32at(p)?;
+    p += 4 + u32at(p)?; // topic
+    p += 4 + u32at(p)?; // item
+    let native = b.get(p + 4..(p + 4 + u32at(p)?).min(b.len()))?;
+    if class.eq_ignore_ascii_case("package") {
+        // u16 2, label\0, source path\0, u32 type, u32 len + temp path, u32 len + file data
+        let z = |from: usize| native.get(from..)?.iter().position(|&c| c == 0).map(|i| from + i);
+        let label_end = z(2)?;
+        let label = String::from_utf8_lossy(&native[2..label_end]).to_string();
+        let mut q = z(label_end + 1)? + 1 + 4;
+        let at = |q: usize| native.get(q..q + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+        q += 4 + at(q)?;
+        let file = native.get(q + 4..(q + 4 + at(q)?).min(native.len()))?;
+        let name = label.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).map_or_else(|| format!("object{n}.bin"), String::from);
+        return Some((class, name, file.to_vec()));
+    }
+    Some((class.clone(), format!("object{n}.{}", guess_ext(native)), native.to_vec()))
+}
+
+fn rtf(data: &[u8]) -> Vec<String> {
+    let obj = has(data, "\\objdata");
+    let (objects, junk) = rtf_objects(data);
+    let parsed: Vec<_> = objects.iter().enumerate().filter_map(|(i, o)| ole1(o, i + 1)).collect();
+    let eq = ["equation.3", "equation native", "4571756174696f6e2e33", "4571756174696f6e204e6174697665"];
+    // the Equation object's class, or its "Equation Native" stream inside the decoded OLE2 data
+    let equation = parsed.iter().any(|o| o.0.to_lowercase().starts_with("equation")
+        || (is_ole(&o.2) && ole_streams(&o.2).iter().any(|s| s.0.eq_ignore_ascii_case("equation native"))));
+    let mut out = vec![];
+    if obj && (equation || eq.iter().any(|e| has(data, e))) {
+        out.push("Document: RTF Equation Editor exploit (CVE-2017-11882 / CVE-2018-0802)".into());
+    } else if obj && has(data, "\\objupdate") {
+        out.push("Suspicious document: RTF object updates itself on open".into());
+    }
+    if parsed.iter().any(|o| o.0.eq_ignore_ascii_case("package") && names_program(o.1.as_bytes(), false)) {
+        out.push("Suspicious document: RTF carries a program (OLE package)".into());
+    }
+    if junk {
+        out.push("Suspicious document: RTF object data is obfuscated".into());
+    }
+    out
+}
+
+// --- HTML smuggling ---------------------------------------------------------------------
+
+fn is_html(data: &[u8]) -> bool {
+    let head = data[..data.len().min(1024)].to_ascii_lowercase();
+    [&b"<!doctype html"[..], b"<html", b"<svg", b"<script", b"<head", b"<body", b"<?xml"].iter().any(|t| head.windows(t.len()).any(|w| w == *t))
+}
+
+/// Payloads an HTML/SVG page carries to hand over as a download (HTML smuggling): a page that builds a Blob or
+/// data: URL and clicks a download link for it, with a base64 string or a byte array of 512+ bytes that isn't an
+/// image or font. Concatenated string pieces ("TVqQ" + "AAMA") are joined first.
+fn smuggled(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    if !is_html(data) || data.len() > 16 << 20 {
+        return vec![];
+    }
+    let text = String::from_utf8_lossy(data);
+    let lower = text.to_lowercase();
+    let saves = lower.contains("mssaveoropenblob") || (lower.contains("download") && lower.contains(".click("));
+    let builds = lower.contains("new blob") || lower.contains("createobjecturl") || lower.contains("data:application/");
+    if !(saves && builds) {
+        return vec![];
+    }
+    let mut joined = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' || c == '`' {
+            // `" + "` or `" +\n "`: drop it, so the pieces form one run
+            let rest: String = chars.clone().take(16).collect();
+            let t = rest.trim_start();
+            if let Some(after) = t.strip_prefix('+') && after.trim_start().starts_with(['"', '\'', '`']) {
+                let skip = rest.len() - after.trim_start().len() + 1;
+                for _ in 0..rest[..skip].chars().count() { chars.next(); }
+                continue;
+            }
+        }
+        joined.push(c);
+    }
+    let image = |b: &[u8]| [&b"\x89PNG"[..], b"\xff\xd8\xff", b"GIF8", b"<svg", b"wOF", b"\0\x01\0\0", b"OTTO", b"RIFF", b"<?xml"].iter().any(|m| b.starts_with(m));
+    let mut found: Vec<Vec<u8>> = joined.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c))).filter(|r| r.len() >= 684)
+        .filter_map(crate::script::base64).collect();
+    // byte arrays: new Uint8Array([77,90,144,...])
+    for part in lower.split('[').skip(1) {
+        let list = part.split(']').next().unwrap_or("");
+        let bytes: Option<Vec<u8>> = list.split(',').map(|n| n.trim().parse::<u8>().ok()).collect();
+        if let Some(b) = bytes.filter(|b| b.len() >= 512) { found.push(b) }
+    }
+    let mut left = PDF_BUDGET;
+    let mut out = vec![];
+    for b in found.into_iter().filter(|b| b.len() >= 512 && !image(b)).take(20) {
+        if b.len() > left { break }
+        left -= b.len();
+        out.push((format!("smuggled{}.{}", out.len() + 1, guess_ext(&b)), b));
+    }
+    out
+}
+
+fn smuggling(data: &[u8]) -> Vec<String> {
+    let files = smuggled(data);
+    if files.is_empty() {
+        vec![]
+    } else if let Some(f) = files.iter().find(|f| !f.0.ends_with(".bin") && !f.0.ends_with(".pdf")) {
+        vec![format!("Document: HTML smuggling drops a file ({})", ext_part(&f.0))]
+    } else {
+        vec!["Suspicious document: HTML page builds a download from embedded data".into()]
+    }
+}
+
+fn ext_part(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or("")
+}
+
+// --- UDF disk images --------------------------------------------------------------------
+
+const UDF_SECTOR: usize = 2048;
+
+/// A UDF-only image (an NSR descriptor, no ISO9660 CD001): Windows mounts these, bsdtar can't read them.
+pub fn is_udf(data: &[u8]) -> bool {
+    let ids: Vec<&[u8]> = (16..32).filter_map(|s| data.get(s * UDF_SECTOR + 1..s * UDF_SECTOR + 6)).collect();
+    ids.iter().any(|i| *i == b"NSR02" || *i == b"NSR03") && !ids.iter().any(|i| *i == b"CD001")
+}
+
+/// Files of a UDF image (ECMA-167), folders four deep, 2000 files and PDF_BUDGET bytes at most.
+fn udf_files(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let sec = |n: usize| n.checked_mul(UDF_SECTOR).and_then(|o| data.get(o..o + UDF_SECTOR));
+    let u16at = |b: &[u8], o: usize| b.get(o..o + 2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize);
+    let u32at = |b: &[u8], o: usize| b.get(o..o + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let mut out = vec![];
+    let Some(avdp) = sec(256).filter(|b| u16at(b, 0) == 2) else { return out };
+    let (mut part, mut fsd) = (None, None);
+    let loc = u32at(avdp, 20);
+    for s in loc..loc + (u32at(avdp, 16) / UDF_SECTOR).min(64) {
+        let Some(b) = sec(s) else { break };
+        match u16at(b, 0) {
+            5 => part = Some(u32at(b, 188)),
+            6 => fsd = Some(u32at(b, 252)),
+            8 => break,
+            _ => {}
+        }
+    }
+    let (Some(part), Some(fsd)) = (part, fsd) else { return out };
+    let block = |lbn: usize| sec(part + lbn);
+    let Some(root) = block(fsd).filter(|b| u16at(b, 0) == 256).map(|b| u32at(b, 404)) else { return out };
+    // (is a folder, content) of the File Entry at `lbn`
+    let entry = |lbn: usize, cap: usize| -> Option<(bool, Vec<u8>)> {
+        let b = block(lbn)?;
+        let (l_ea, base) = match u16at(b, 0) { 261 => (168, 176), 266 => (208, 216), _ => return None };
+        let size = (u32at(b, 56) | u32at(b, 60) << 32).min(cap);
+        let ads = b.get(base + u32at(b, l_ea)..base + u32at(b, l_ea) + u32at(b, l_ea + 4))?;
+        let mut v = vec![];
+        match u16at(b, 34) & 7 {
+            3 => v.extend_from_slice(ads),
+            t @ (0 | 1) => {
+                for ad in ads.chunks_exact(if t == 0 { 8 } else { 16 }) {
+                    let (len, pos) = (u32at(ad, 0) & 0x3fff_ffff, u32at(ad, 4));
+                    if let Some(x) = (part + pos).checked_mul(UDF_SECTOR).and_then(|o| data.get(o..(o + len).min(data.len()))) {
+                        v.extend_from_slice(x);
+                    }
+                    if v.len() >= size { break }
+                }
+            }
+            _ => return None,
+        }
+        v.truncate(size);
+        Some((b[27] == 4, v))
+    };
+    let mut left = PDF_BUDGET;
+    let mut todo = vec![(root, String::new(), 0)];
+    while let Some((lbn, prefix, depth)) = todo.pop() {
+        let Some((true, dir)) = entry(lbn, 1 << 20) else { continue };
+        let mut p = 0;
+        while p + 38 <= dir.len() && u16at(&dir, p) == 257 {
+            let (flags, l_fi, icb, l_iu) = (dir[p + 18], dir[p + 19] as usize, u32at(&dir, p + 24), u16at(&dir, p + 36));
+            let raw = dir.get(p + 38 + l_iu..p + 38 + l_iu + l_fi).unwrap_or(&[]);
+            let name: String = match raw.first() {
+                Some(16) => String::from_utf16_lossy(&raw[1..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+                Some(_) => raw[1..].iter().map(|&c| c as char).collect(),
+                None => String::new(),
+            };
+            p += (38 + l_iu + l_fi + 3) & !3;
+            if flags & 0x0c != 0 || name.is_empty() || name.contains(['/', '\\']) {
+                continue; // parent link, deleted entry
+            }
+            if flags & 2 != 0 {
+                if depth < 4 { todo.push((icb, format!("{prefix}{name}/"), depth + 1)) }
+            } else if let Some((false, body)) = entry(icb, left) {
+                left -= body.len();
+                out.push((format!("{prefix}{name}"), body));
+                if left == 0 || out.len() >= 2000 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Excel 4.0 macro sheets in xlsm/xlsb ------------------------------------------------
+
+/// ptgFuncVar (0x22/0x42/0x62, argc, function) calling EXEC (110), CALL (150) or REGISTER (149).
+fn xlm_calls(b: &[u8]) -> bool {
+    b.windows(4).any(|w| matches!(w[0], 0x22 | 0x42 | 0x62) && [110, 150, 149].contains(&(u16::from_le_bytes([w[2], w[3]]) & 0x7fff)))
+}
+
+/// A macro sheet part (xl/macrosheets/*.xml, or *.bin in an xlsb) that runs commands or downloads.
+pub fn xlm_part_runs(part: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(part).to_lowercase();
+    ["exec(", "call(", "register(", "urldownloadtofile"].iter().any(|k| t.contains(k)) || (!t.contains("<?xml") && xlm_calls(part))
 }
 
 // --- Office macros -------------------------------------------------------------------
@@ -486,7 +784,7 @@ fn xls_xlm(wb: &[u8]) -> Vec<String> {
         let body = &wb[p + 4..(p + 4 + n).min(wb.len())];
         match t {
             0x85 if body.len() >= 6 && body[5] == 1 => { sheet = true; hidden |= body[4] & 3 == 2 }
-            0x06 if body.len() > 22 => calls |= body[22..].windows(4).any(|w| matches!(w[0], 0x22 | 0x42 | 0x62) && [110, 150, 149].contains(&(u16::from_le_bytes([w[2], w[3]]) & 0x7fff))),
+            0x06 if body.len() > 22 => calls |= xlm_calls(&body[22..]),
             _ => {}
         }
         p += 4 + n;
@@ -543,15 +841,7 @@ pub fn check(data: &[u8]) -> Vec<String> {
         }
     } else if data.starts_with(b"{\\rt") {
         // Word accepts any "{\rt..." header, so exploits often drop the "f"
-        let obj = has(data, "\\objdata");
-        let eq = ["equation.3", "equation native", "4571756174696f6e2e33", "4571756174696f6e204e6174697665"];
-        if obj && eq.iter().any(|e| has(data, e)) {
-            vec!["Document: RTF Equation Editor exploit (CVE-2017-11882 family)".into()]
-        } else if obj && has(data, "\\objupdate") {
-            vec!["Suspicious document: RTF object updates itself on open".into()]
-        } else {
-            vec![]
-        }
+        rtf(data)
     } else if data.starts_with(ONENOTE) {
         let mut mz = false;
         let mut from = 0;
@@ -564,6 +854,8 @@ pub fn check(data: &[u8]) -> Vec<String> {
         } else {
             vec![]
         }
+    } else if is_html(data) {
+        smuggling(data)
     } else {
         vec![]
     }
@@ -630,9 +922,9 @@ pub mod tests {
     #[test]
     fn rtf_rules() {
         assert_eq!(check(b"{\\rtf1{\\object\\objemb{\\*\\objclass Equation.3}{\\*\\objdata 0105}}}"),
-                   ["Document: RTF Equation Editor exploit (CVE-2017-11882 family)"]);
+                   ["Document: RTF Equation Editor exploit (CVE-2017-11882 / CVE-2018-0802)"]);
         assert_eq!(check(b"{\\rtx{\\object\\objemb{\\*\\objdata 01050000020000000b0000004571756174696f6e2e3300}}}"),
-                   ["Document: RTF Equation Editor exploit (CVE-2017-11882 family)"]);
+                   ["Document: RTF Equation Editor exploit (CVE-2017-11882 / CVE-2018-0802)"]);
         assert_eq!(check(b"{\\rtf1{\\object\\objautlink\\objupdate{\\*\\objdata 0105}}}"),
                    ["Suspicious document: RTF object updates itself on open"]);
         assert!(check(b"{\\rtf1\\ansi Hello {\\b world}}").is_empty());
@@ -724,6 +1016,157 @@ pub mod tests {
         assert!(ole_streams(&f[..600]).len() < 3); // cut short: no panic
     }
 
+    /// An RTF holding one embedded OLE1 object of `class`, its hex split by `sep` every 16 bytes.
+    pub fn rtf_object(class: &str, native: &[u8], sep: &str) -> Vec<u8> {
+        let c = format!("{class}\0");
+        let obj = [&0x0501u32.to_le_bytes()[..], &2u32.to_le_bytes(), &(c.len() as u32).to_le_bytes(), c.as_bytes(),
+                   &0u32.to_le_bytes(), &0u32.to_le_bytes(), &(native.len() as u32).to_le_bytes(), native].concat();
+        let hex: Vec<String> = obj.chunks(16).map(hex::encode).collect();
+        format!("{{\\rtf1{{\\object\\objemb{{\\*\\objclass {class}}}{{\\*\\objdata {}}}}}}}", hex.join(sep)).into_bytes()
+    }
+
+    pub fn package(name: &str, data: &[u8]) -> Vec<u8> {
+        let tmp = format!("C:\\Temp\\{name}\0");
+        [&2u16.to_le_bytes()[..], name.as_bytes(), b"\0", format!("C:\\{name}\0").as_bytes(), &0x0003_0000u32.to_le_bytes(),
+         &(tmp.len() as u32).to_le_bytes(), tmp.as_bytes(), &(data.len() as u32).to_le_bytes(), data].concat()
+    }
+
+    #[test]
+    fn rtf_objects_are_decoded() {
+        let pkg = package("invoice.exe", b"MZ\x90\0payload");
+        // hex padded with a control word and an ignorable group, as exploit kits do
+        let rtf = rtf_object("Package", &pkg, "\\par{\\*\\junk 00}\r\n");
+        assert_eq!(embedded(&rtf), (".rtf", vec![("invoice.exe".to_string(), b"MZ\x90\0payload".to_vec())]));
+        assert_eq!(check(&rtf), ["Suspicious document: RTF carries a program (OLE package)", "Suspicious document: RTF object data is obfuscated"]);
+        // the Equation Editor object, found by its decoded class even though the hex hides the name
+        let eq = rtf_object("Equation.3", &cfb(&[("Equation Native", &[0x1c, 0, 0, 0, 2, 0])]), "\n");
+        assert_eq!(check(&eq), ["Document: RTF Equation Editor exploit (CVE-2017-11882 / CVE-2018-0802)"]);
+    }
+
+    #[test]
+    fn clean_rtf_object_stays_clean() {
+        // Word's usual layout: a Paint picture, plain hex in lines
+        let rtf = rtf_object("PBrush", b"BM\x36\0\0\0\0\0\0\0\x36\0\0\0", "\r\n");
+        assert!(check(&rtf).is_empty());
+        assert_eq!(embedded(&rtf).1.len(), 1);
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        data.chunks(3).flat_map(|c| {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            (0..4).map(move |i| if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' })
+        }).collect()
+    }
+
+    pub fn smuggling_page(payload: &[u8]) -> Vec<u8> {
+        let s = b64(payload);
+        let (a, b) = s.split_at(s.len() / 2);
+        format!("<!DOCTYPE html><html><body><script>\nvar d = \"{a}\" +\n  \"{b}\";\nvar bin = atob(d), u = new Uint8Array(bin.length);\n\
+                 var blob = new Blob([u], {{type: 'application/octet-stream'}});\nvar a = document.createElement('a');\n\
+                 a.href = URL.createObjectURL(blob); a.download = 'invoice.iso'; a.click();\n</script></body></html>").into_bytes()
+    }
+
+    #[test]
+    fn html_smuggling() {
+        let mut exe = b"MZ\x90\0".to_vec();
+        exe.extend((0..2000u32).map(|i| (i * 7) as u8));
+        let page = smuggling_page(&exe);
+        assert_eq!(check(&page), ["Document: HTML smuggling drops a file (exe)"]);
+        assert_eq!(embedded(&page), (".html", vec![("smuggled1.exe".to_string(), exe.clone())]));
+        // the same as a byte array
+        let list: Vec<String> = exe.iter().map(|b| b.to_string()).collect();
+        let arr = format!("<html><script>var u = new Uint8Array([{}]); var b = new Blob([u]); var a = document.createElement('a'); \
+                           a.href = URL.createObjectURL(b); a.download = 'x.exe'; a.click();</script></html>", list.join(","));
+        assert_eq!(embedded(arr.as_bytes()).1, [("smuggled1.exe".to_string(), exe)]);
+    }
+
+    #[test]
+    fn clean_html_download_stays_clean() {
+        // an "export" button over a big inline image: a download, but nothing smuggled
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(vec![0x55; 3000]);
+        let page = String::from_utf8(smuggling_page(&png)).unwrap().replace("<body>", "<body><img src=\"data:image/png;base64,iVBORw0KGgo\">");
+        assert!(check(page.as_bytes()).is_empty() && embedded(page.as_bytes()).1.is_empty());
+        assert!(check(b"<html><body><a href=\"setup.exe\" download>Download</a></body></html>").is_empty());
+    }
+
+    /// A UDF-only image (ECMA-167, 2048-byte blocks): files in the root and in one folder, each in one block.
+    pub fn udf(root: &[(&str, &[u8])], folder: &[(&str, &[u8])]) -> Vec<u8> {
+        const S: usize = 2048;
+        const PART: usize = 270;
+        let mut img = vec![0u8; 400 * S];
+        fn w(img: &mut [u8], at: usize, v: &[u8]) { img[at..at + v.len()].copy_from_slice(v) }
+        for (s, id) in [(16, b"BEA01"), (17, b"NSR02"), (18, b"TEA01")] { w(&mut img, s * S + 1, id) }
+        w(&mut img, 256 * S, &2u16.to_le_bytes());
+        w(&mut img, 256 * S + 16, &(3 * S as u32).to_le_bytes());
+        w(&mut img, 256 * S + 20, &257u32.to_le_bytes());
+        w(&mut img, 257 * S, &5u16.to_le_bytes());
+        w(&mut img, 257 * S + 188, &(PART as u32).to_le_bytes());
+        w(&mut img, 258 * S, &6u16.to_le_bytes()); // file set descriptor at block 0
+        w(&mut img, 259 * S, &8u16.to_le_bytes());
+        w(&mut img, PART * S, &256u16.to_le_bytes());
+        w(&mut img, PART * S + 404, &1u32.to_le_bytes()); // root File Entry at block 1
+        // File Entry at `lbn`: a folder holds its identifiers inline, a file points at one data block
+        let fe = |img: &mut Vec<u8>, lbn: usize, dir: bool, body: &[u8], data_lbn: usize| {
+            let at = (PART + lbn) * S;
+            w(img, at, &261u16.to_le_bytes());
+            img[at + 27] = if dir { 4 } else { 5 };
+            w(img, at + 34, &(if dir { 3u16 } else { 0 }).to_le_bytes());
+            w(img, at + 56, &(body.len() as u32).to_le_bytes());
+            if dir {
+                w(img, at + 172, &(body.len() as u32).to_le_bytes());
+                w(img, at + 176, body);
+            } else {
+                w(img, at + 172, &8u32.to_le_bytes());
+                w(img, at + 176, &(body.len() as u32).to_le_bytes());
+                w(img, at + 180, &(data_lbn as u32).to_le_bytes());
+                w(img, (PART + data_lbn) * S, body);
+            }
+        };
+        let fid = |name: &str, lbn: usize, dir: bool| {
+            let mut f = vec![0u8; 38];
+            f[..2].copy_from_slice(&257u16.to_le_bytes());
+            f[18] = if dir { 2 } else { 0 };
+            f[19] = name.len() as u8 + 1;
+            f[24..28].copy_from_slice(&(lbn as u32).to_le_bytes());
+            f.push(8);
+            f.extend(name.as_bytes());
+            f.resize(f.len().div_ceil(4) * 4, 0);
+            f
+        };
+        let (mut next, mut data) = (2, 100);
+        let mut files = |img: &mut Vec<u8>, list: &[(&str, &[u8])], next: &mut usize| -> Vec<u8> {
+            let mut ids = fid("", 1, true); // the parent link
+            ids[18] = 0x0a;
+            for (name, body) in list {
+                fe(img, *next, false, body, data);
+                ids.extend(fid(name, *next, false));
+                *next += 1;
+                data += 1;
+            }
+            ids
+        };
+        let mut root_ids = files(&mut img, root, &mut next);
+        if !folder.is_empty() {
+            let dir_lbn = next;
+            next += 1;
+            let sub = files(&mut img, folder, &mut next);
+            fe(&mut img, dir_lbn, true, &sub, 0);
+            root_ids.extend(fid("docs", dir_lbn, true));
+        }
+        fe(&mut img, 1, true, &root_ids, 0);
+        img
+    }
+
+    #[test]
+    fn udf_images_are_listed() {
+        let img = udf(&[("invoice.lnk", b"L\0\0\0shortcut")], &[("readme.txt", b"hello")]);
+        assert!(is_udf(&img));
+        assert_eq!(embedded(&img), (".udf", vec![("invoice.lnk".to_string(), b"L\0\0\0shortcut".to_vec()), ("docs/readme.txt".into(), b"hello".to_vec())]));
+        assert!(udf_files(&img[..300 * 2048]).len() <= 2); // cut short: no panic
+    }
+
     #[test]
     fn excel4_macro_sheets() {
         let rec = |t: u16, body: &[u8]| [&t.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat();
@@ -764,7 +1207,7 @@ pub mod tests {
     fn pdf_embedded_files_are_extracted() {
         let mut pdf = b"%PDF-1.7\n3 0 obj\n<</Type/Filespec/F(invoice.pdf.exe)/UF(invoice.pdf.exe)/EF<</F 5 0 R>>>>\nendobj\n".to_vec();
         pdf.extend(flate_obj(5, "/Type/EmbeddedFile", b"MZ\x90\0payload"));
-        assert_eq!(embedded(&pdf), [("invoice.pdf.exe".to_string(), b"MZ\x90\0payload".to_vec())]);
+        assert_eq!(embedded(&pdf).1, [("invoice.pdf.exe".to_string(), b"MZ\x90\0payload".to_vec())]);
         assert_eq!(check(&pdf), ["Suspicious document: PDF carries a program"]);
     }
 
@@ -775,7 +1218,7 @@ pub mod tests {
         pdf.extend(flate_obj(4, "", b"BT /F1 12 Tf 72 712 Td (Hello, world) Tj ET"));
         pdf.extend(flate_obj(6, "/Type/ObjStm/N 1/First 4", b"7 0 <</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"));
         assert!(check(&pdf).is_empty());
-        assert!(embedded(&pdf).is_empty());
+        assert!(embedded(&pdf).1.is_empty());
         assert!(pdf_parts(&pdf).inflated.windows(5).any(|w| w == b"Hello"));
     }
 
@@ -819,6 +1262,6 @@ pub mod tests {
         one.extend([0; 12]);
         one.extend(hta);
         one.extend(vec![0; 50]);
-        assert_eq!(embedded(&one), [("embedded1.hta".to_string(), hta.to_vec())]);
+        assert_eq!(embedded(&one).1, [("embedded1.hta".to_string(), hta.to_vec())]);
     }
 }
