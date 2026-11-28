@@ -1072,6 +1072,64 @@ fn yara_sees_decoded_script_payloads() {
 }
 
 #[test]
+fn mail_attachments_are_scanned_like_archive_members() {
+    let d = tmp();
+    let zip = zip_bytes(&[("inner.exe", b"MZ fake SPINY_ATTACHMENT_MARK")]);
+    let b64 = |b: &[u8]| {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in b.chunks(3) {
+            let n = c.iter().enumerate().fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
+            for k in 0..4 { s.push(if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' }) }
+        }
+        s
+    };
+    let mail = format!("From: billing@example.com\r\nSubject: Invoice\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n\
+--b1\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n\
+--b1\r\nContent-Type: application/octet-stream; name=\"invoice.exe\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+TVogZmFrZSBTUElOWV9BVFRBQ0hNRU5UX01BUks=\r\n\
+--b1\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"docs.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+--b1--\r\n", b64(&zip));
+    std::fs::write(d.join("x.eml"), mail).unwrap();
+    let rule = r#"rule Spiny_Att { strings: $a = "SPINY_ATTACHMENT_MARK" condition: $a }"#;
+    assert_eq!(run(&d, &sigs(Some(rule)), None, &HashSet::new()), [
+        t("threat", "YARA: Spiny_Att", "x.eml > docs.zip > inner.exe"),
+        t("threat", "YARA: Spiny_Att", "x.eml > invoice.exe"),
+    ]);
+}
+
+#[test]
+fn mail_signatures_see_the_decoded_text() {
+    let d = tmp();
+    // "Click here now" only exists once quoted-printable is undone
+    std::fs::write(d.join("m.eml"), b"From: a@example.com\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+Cl=69ck   here=\r\n now").unwrap();
+    let mut s = sigs(None);
+    s.norm = Some(yara_x::compile(crate::clamyara::ndb_rule("Email.Test-1:4:*:636c69636b2068657265206e6f77", 1).unwrap().as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [t("threat", "ClamAV: Email.Test-1", "m.eml")]);
+}
+
+#[test]
+fn newsletter_mail_stays_clean() {
+    let d = tmp();
+    let mail = "Return-Path: <news@shop.example>\r\nFrom: Shop <news@shop.example>\r\nSubject: =?utf-8?Q?Week=E2=80=99s_deals?=\r\n\
+MIME-Version: 1.0\r\nList-Unsubscribe: <https://shop.example/u?id=1>\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+--r\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+--a\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+This week: 20% off shoes =E2=80=93 shop now at https://shop.example/?utm_source=3Dmail\r\nUnsubscribe: https://shop.e=\r\nxample/u\r\n\
+--a\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+<!DOCTYPE html><html><head><style>body{font-family:Arial}</style><!--[if mso]><xml><o:OfficeDocumentSettings/></xml><![endif]--></head>\r\n\
+<body><table width=3D\"600\"><tr><td><img src=3D\"cid:logo\" alt=3D\"Shop\">&nbsp;<a href=3D\"https://shop.example/?a=3D1&amp;b=3D2\">Shop now &raquo;</a>\r\n\
+<img src=3D\"https://t.shop.example/open.gif\" width=3D\"1\" height=3D\"1\"></td></tr></table></body></html>\r\n\
+--a--\r\n\
+--r\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\n\
+--r--\r\n";
+    std::fs::write(d.join("news.eml"), mail).unwrap();
+    assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), []);
+}
+
+#[test]
 fn container_signatures_check_archive_members_only() {
     let d = tmp();
     let member = b"dex\n035 http://evil.test/check.php?id=";

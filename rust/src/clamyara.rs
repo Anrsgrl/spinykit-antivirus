@@ -128,26 +128,76 @@ pub const NORM: &[u8] = b"\0spinyN";
 const NORM_COND: &str = "(uint32(0) == 0x69707300 and uint16(4) == 0x796E and uint8(6) == 0x4E)";
 
 /// ClamAV-style normalized text (lowercase, each whitespace run one space) behind NORM, for the HTML/mail/text
-/// signatures; None for binary or big files.
-/// shortcut: ClamAV's HTML normalizer also strips comments and decodes entities/script escapes, and mail
-/// signatures see decoded MIME parts; this is the text normalizer only. Add those if HTML/mail samples slip through.
+/// signatures; None for binary or big files. HTML loses its comments and has character references decoded, as in
+/// ClamAV's htmlnorm; a mail also brings its decoded text parts (base64 / quoted-printable bodies).
+/// shortcut: no script-escape decoding (JScript.Encode, %u and \x escapes) and no tag-stripped copy; add those if
+/// HTML samples slip through.
 pub fn normalize(data: &[u8], ext: &str) -> Option<Vec<u8>> {
     if data.len() > 4 << 20 || data.starts_with(b"MZ") || data[..data.len().min(4096)].contains(&0) { return None }
     let head = data[..data.len().min(1024)].to_ascii_lowercase();
     let has = |n: &[u8]| head.windows(n.len()).any(|w| w == n);
     let html = [".htm", ".html", ".hta", ".xhtml", ".svg", ".mht", ".php", ".asp", ".aspx", ".jsp"].contains(&ext)
         || has(b"<html") || has(b"<script") || has(b"<!doctype html");
-    let mail = [".eml", ".msg", ".mbox"].contains(&ext)
-        || [&b"received:"[..], b"return-path:", b"mime-version:", b"from:"].iter().any(|h| head.starts_with(h));
+    let mail = crate::mail::is_mail(data, ext);
     let mut out = NORM.to_vec();
     out.push(html as u8 | (mail as u8) << 1);
-    let mut space = false;
+    text(&mut out, &if html { html_clean(data) } else { data.to_vec() });
+    if mail {
+        for p in crate::mail::parts(data).iter().filter(|p| p.name.is_none() && p.ctype.starts_with("text/")) {
+            out.push(b' ');
+            text(&mut out, &if p.ctype == "text/html" { html_clean(&p.body) } else { p.body.clone() });
+        }
+    }
+    Some(out)
+}
+
+// lowercase, each whitespace run one space
+fn text(out: &mut Vec<u8>, data: &[u8]) {
+    let mut space = out.last() == Some(&b' ');
     for &b in data {
         let ws = b.is_ascii_whitespace() || b == 0x0b;
         if !(ws && space) { out.push(if ws { b' ' } else { b.to_ascii_lowercase() }) }
         space = ws;
     }
-    Some(out)
+}
+
+/// HTML as ClamAV's normalizer sees it before matching: comments dropped, character references decoded.
+fn html_clean(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i..].starts_with(b"<!--") {
+            i = data[i + 4..].windows(3).position(|w| w == b"-->").map_or(data.len(), |p| i + 4 + p + 3);
+            continue;
+        }
+        if data[i] == b'&' && let Some((c, n)) = entity(&data[i + 1..]) {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            i += 1 + n;
+            continue;
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The character reference after a '&' (`#65;`, `#x41;`, `amp;`; the ';' may be missing): (char, bytes used).
+fn entity(s: &[u8]) -> Option<(char, usize)> {
+    let semi = |n: usize| n + (s.get(n) == Some(&b';')) as usize;
+    if s.first() == Some(&b'#') {
+        let hex = matches!(s.get(1), Some(b'x' | b'X'));
+        let start = 1 + hex as usize;
+        let digits = s[start..].iter().take_while(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() }).count().min(8);
+        if digits == 0 { return None }
+        let v = u32::from_str_radix(std::str::from_utf8(&s[start..start + digits]).ok()?, if hex { 16 } else { 10 }).ok()?;
+        return Some((char::from_u32(v).filter(|&c| c != '\0')?, semi(start + digits)));
+    }
+    let n = s.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+    // nbsp as a plain space, so it joins the whitespace run around it
+    let c = match s[..n].to_ascii_lowercase().as_slice() {
+        b"amp" => '&', b"lt" => '<', b"gt" => '>', b"quot" => '"', b"apos" => '\'', b"nbsp" => ' ', _ => return None,
+    };
+    Some((c, semi(n)))
 }
 
 /// A ClamAV PCRE subsig as a YARA regex; None for flags YARA lacks, or a regex with no literal run of 4+
@@ -403,6 +453,16 @@ mod tests {
         assert_eq!(count(html(), &normalize(raw, ".bat").unwrap()), 0);
         assert_eq!(count(html(), &normalize(raw, ".html").unwrap()), 1);
         assert!(normalize(b"MZ\x90\0", ".exe").is_none());
+        // HTML: comments go, character references are decoded; text files keep both as they are
+        let page = b"<p>doc<!-- x -->ument&#46;wr&#x69;te(&quot;&lt;scr&#105;pt&gt;&amp &AMP;&#0; &nbsp;</p>";
+        assert_eq!(&normalize(page, ".html").unwrap()[8..], "<p>document.write(\"<script>& &&#0; </p>".as_bytes());
+        assert_eq!(&normalize(b"a<!--b", ".htm").unwrap()[8..], b"a");
+        assert_eq!(&normalize(b"&lt;<!--x-->", ".txt").unwrap()[8..], b"&lt;<!--x-->");
+        // mail: the decoded text parts follow the raw text
+        let mail = b"Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\nPGI+SGk8IS0tLS0+ICZhbXA7PC9iPg==";
+        let n = normalize(mail, ".eml").unwrap();
+        assert_eq!(n[7], 2);
+        assert!(n.ends_with(b" <b>hi &</b>"), "{}", String::from_utf8_lossy(&n));
         assert!(ndb_rule("Txt.Test-2:7:0:736574206b656c3d", 3).is_none()); // anchored: not tracked
         assert!(ldb_rule("Win.Test-1;Engine:51-255,Target:1,NumberOfSections:3-5;0;6869206869", 4).unwrap().contains("pe.number_of_sections >= 3"));
     }
