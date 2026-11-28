@@ -659,6 +659,32 @@ pub fn persistence_registry() -> Vec<Persist> {
             }
         }
     }
+    // browser extensions malware adds: forced in by policy from outside the stores, or loaded unpacked / from the
+    // command line (ChromeLoader) into a Chromium profile
+    for (root, hive) in [(HKEY_LOCAL_MACHINE, "HKLM"), (HKEY_CURRENT_USER, "HKCU")] {
+        for browser in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave"] {
+            let key = format!(r"Software\Policies\{browser}\ExtensionInstallForcelist");
+            for n in reg_names(root == HKEY_LOCAL_MACHINE, &key) {
+                if let Some(v) = reg_str(root, &key, &n).filter(|v| forced_from_outside(v)) {
+                    add(format!(r"{hive}\{key}"), v, Some(("suspicious", "Browser extension force-installed from outside the stores")));
+                }
+            }
+        }
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    for browser in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave-Browser"] {
+        let Ok(dirs) = std::fs::read_dir(local.join(browser).join("User Data")) else { continue };
+        for profile in dirs.flatten().map(|d| d.path()) {
+            for prefs in ["Secure Preferences", "Preferences"] {
+                let Ok(text) = std::fs::read_to_string(profile.join(prefs)) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let shown = format!("{browser} {}", profile.file_name().unwrap_or_default().to_string_lossy());
+                for p in sideloaded_extensions(&shown, &v) {
+                    add(p.source, p.command, p.alarm);
+                }
+            }
+        }
+    }
     // ClickFix: a fake "verify you are human" page tells the user to paste a command into Win+R; Windows keeps it
     let mru = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
     for n in reg_names(false, mru).into_iter().filter(|n| n != "MRUList") {
@@ -669,6 +695,31 @@ pub fn persistence_registry() -> Vec<Persist> {
         }
     }
     out
+}
+
+/// An ExtensionInstallForcelist value ("<id>;<update url>", or a bare id meaning the browser's own store) that
+/// points anywhere but the Chrome Web Store or Edge Add-ons.
+pub fn forced_from_outside(value: &str) -> bool {
+    value.split_once(';').is_some_and(|(_, url)| {
+        let u = url.trim().to_lowercase();
+        !["https://clients2.google.com/", "https://edge.microsoft.com/"].iter().any(|s| u.starts_with(s))
+    })
+}
+
+/// Extensions in a Chromium profile's (Secure) Preferences that no store installed: location 4 is "Load unpacked"
+/// (developer mode), 8 the --load-extension command line.
+pub fn sideloaded_extensions(profile: &str, prefs: &serde_json::Value) -> Vec<Persist> {
+    let Some(all) = prefs.pointer("/extensions/settings").and_then(|s| s.as_object()) else { return vec![] };
+    all.iter().filter_map(|(id, e)| {
+        let why = match e["location"].as_u64()? {
+            4 => "Browser extension loaded unpacked (not from a store)",
+            8 => "Browser extension loaded from the command line (ChromeLoader-style)",
+            _ => return None,
+        };
+        let name = e.pointer("/manifest/name").and_then(|n| n.as_str()).unwrap_or(id);
+        let path = e["path"].as_str().unwrap_or_default().to_string();
+        Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: path, alarm: Some(("suspicious", why)) })
+    }).collect()
 }
 
 /// A script host or downloader started from the Run box with a web address or a hidden/encoded command: what

