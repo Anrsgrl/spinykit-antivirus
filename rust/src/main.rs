@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod clamyara;
+mod bundles;
 mod docs;
 mod engine;
 mod mail;
