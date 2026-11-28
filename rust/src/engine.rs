@@ -1016,9 +1016,12 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
     }
     // ClamAV's PUA hashes include Microsoft runtimes (msvcr120 in Epic's signed prerequisite MSI): inside a validly
     // signed package, "potentially unwanted" members are the publisher's choice, not an attack
-    let pua_member = |f: &Finding| f.path != shown && f.name.starts_with("ClamAV: PUA.");
-    if depth == 0 && found.iter().any(pua_member) && sys::is_signed(path) {
-        found.retain(|f| !pua_member(f));
+    // and weak signals ("Suspicious YARA", low-score Forge rules) on a signed file in Program Files/Windows are
+    // the publisher's own code (Office's signed vNextDiag.ps1 decodes Base64)
+    let drop = |f: &Finding| (f.path != shown && f.name.starts_with("ClamAV: PUA."))
+        || (f.path == shown && list_kind == "suspicious" && f.name.starts_with("Suspicious "));
+    if depth == 0 && found.iter().any(drop) && sys::is_signed(path) {
+        found.retain(|f| !drop(f));
     }
     // a password hides the payload from every scanner: a classic way to deliver malware
     if depth == 0 && ENCRYPTED.get() && (in_downloads || sys::from_internet(path)) {
@@ -1453,14 +1456,20 @@ pub fn drive_findings(root: &Path) -> Vec<Finding> {
 }
 
 /// Commands typed or pasted into PowerShell (PSReadLine history), one line at a time: ClickFix pages also say
-/// "open Terminal and paste". shortcut: threat rules only, since the history keeps every old line and a dev's
-/// `irm get.scoop.sh | iex` would come back each scan; remember reported lines to also show suspicious ones.
-pub fn history_findings(text: &str, shown: &str) -> Vec<Finding> {
+/// "open Terminal and paste". Threat rules always count; weaker ones only on a line not reported before (`seen`
+/// holds SHA-256s of those lines; `baseline` fills it silently on the first scan, so a dev's old
+/// `irm get.scoop.sh | iex` stays quiet).
+pub fn history_findings(text: &str, shown: &str, seen: &mut HashSet<String>, baseline: bool) -> Vec<Finding> {
     let mut out = vec![];
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        for h in crate::script::check(line.as_bytes()).into_iter().filter(|h| h.starts_with("Script:")) {
+        let hits = crate::script::check(line.as_bytes());
+        let threat = hits.iter().any(|h| h.starts_with("Script:"));
+        let new = !hits.is_empty() && seen.insert(hex::encode(Sha256::digest(line.trim().as_bytes())));
+        if threat || (new && !baseline) {
             let cmd: String = line.trim().chars().take(200).collect();
-            out.push(finding("suspicious", format!("{h} (typed in PowerShell: {cmd})"), shown));
+            for h in hits {
+                out.push(finding("suspicious", format!("{h} (typed in PowerShell: {cmd})"), shown));
+            }
         }
     }
     out

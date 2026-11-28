@@ -303,7 +303,11 @@ impl App {
             let hist = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt");
             if let Ok(b) = std::fs::read(&hist) {
                 let tail = &b[b.len().saturating_sub(1 << 20)..]; // the last ~1 MB: recent commands
-                tamper.extend(engine::history_findings(&String::from_utf8_lossy(tail), &hist.to_string_lossy()));
+                let seen_file = data_dir().join("history_seen.json");
+                let baseline = !seen_file.exists();
+                let mut seen: HashSet<String> = serde_json::from_value(read_json(&seen_file)).unwrap_or_default();
+                tamper.extend(engine::history_findings(&String::from_utf8_lossy(tail), &hist.to_string_lossy(), &mut seen, baseline));
+                let _ = write_json(&seen_file, &json!(seen));
             }
         }
         let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter()

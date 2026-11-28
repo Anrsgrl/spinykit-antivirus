@@ -134,8 +134,10 @@ pub fn payloads(data: &[u8]) -> Vec<Vec<u8>> {
 /// Rule hits on one text, and on it with the cheap tricks undone; the second says whether undoing them mattered.
 fn rule_hits(t: &str) -> (Vec<String>, bool) {
     let names = |t: &str| -> Vec<String> {
-        RULES.iter().filter(|(_, _, n)| near(t, n))
-            .map(|(name, threat, _)| if *threat { format!("Script: {name}") } else { format!("Suspicious script: {name}") }).collect()
+        let mut v: Vec<String> = RULES.iter().filter(|(_, _, n)| near(t, n))
+            .map(|(name, threat, _)| if *threat { format!("Script: {name}") } else { format!("Suspicious script: {name}") }).collect();
+        v.dedup(); // same-named rules sit next to each other
+        v
     };
     let (plain, clear) = (names(t), names(&deobfuscate(t)));
     let hidden = plain.is_empty() && !clear.is_empty();
