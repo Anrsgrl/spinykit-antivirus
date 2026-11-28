@@ -659,7 +659,26 @@ pub fn persistence_registry() -> Vec<Persist> {
             }
         }
     }
+    // ClickFix: a fake "verify you are human" page tells the user to paste a command into Win+R; Windows keeps it
+    let mru = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
+    for n in reg_names(false, mru).into_iter().filter(|n| n != "MRUList") {
+        if let Some(cmd) = reg_str(HKEY_CURRENT_USER, mru, &n) {
+            let cmd = cmd.strip_suffix(r"\1").unwrap_or(&cmd).to_string();
+            let alarm = clickfix(&cmd).then_some(("suspicious", "Command pasted into the Run box (ClickFix attack)"));
+            add(r"Run box history (HKCU\...\Explorer\RunMRU)".into(), cmd, alarm);
+        }
+    }
     out
+}
+
+/// A script host or downloader started from the Run box with a web address or a hidden/encoded command: what
+/// ClickFix pages hand out. Typing `powershell` or `cmd` alone is normal.
+pub fn clickfix(cmd: &str) -> bool {
+    let l = cmd.to_lowercase();
+    let host = ["powershell", "pwsh", "mshta", "cmd", "curl", "conhost", "wscript", "cscript", "rundll32", "msiexec", "certutil", "bitsadmin"]
+        .iter().any(|h| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == *h));
+    let tell = l.contains("http") || l.contains("\\\\") || [" -e ", " -enc", " -ec ", " -w h", "-windowstyle h", "frombase64", "iex", "irm "].iter().any(|t| l.contains(t));
+    host && tell
 }
 
 /// Scheduled tasks and WMI event subscriptions. Both need admin to read from disk/registry directly, but the

