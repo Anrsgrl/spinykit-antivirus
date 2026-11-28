@@ -480,8 +480,11 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
             for line in String::from_utf8_lossy(&raw).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
                 total += 1;
                 let rule = if kind == "ndb" || kind == "ndu" { ndb_rule(line.trim(), total) } else { ldb_rule(line.trim(), total) };
-                if let Some(r) = rule {
-                    rules.push((line.split([':', ';']).next().unwrap_or("").to_string(), r));
+                let name = line.split([':', ';']).next().unwrap_or("");
+                // PUA "Packer" rules flag any program built with some packer or linker (clean NVIDIA, OBS, Microsoft
+                // DLLs in Program Files): noise, and packed code gets our own checks anyway
+                if let Some(r) = rule.filter(|_| !name.starts_with("PUA.") || !name.contains(".Packer.")) {
+                    rules.push((name.to_string(), r));
                 }
             }
         }
