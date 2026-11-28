@@ -1189,3 +1189,21 @@ fn make_test_body_rules() {
     let rules = yara_x::compile(r#"rule clam_1 { meta: clam = "Test.LateCheck" strings: $a = "SPINY_LATE_MARKER_7781" condition: $a }"#).unwrap();
     std::fs::write(dir.join("body-0.yrx"), update::seal(&rules).unwrap()).unwrap();
 }
+
+/// A manual scan loads ClamAV's body rules in-process: their memory must go back once the scan drops them.
+/// Run by hand with --ignored --nocapture (needs the real signatures).
+#[test]
+#[ignore]
+fn deep_scan_memory_comes_back() {
+    let before = ram_mb();
+    let sigs = update::load_sigs(&store::data_dir(), true);
+    let loaded = ram_mb();
+    let dir = PathBuf::from(std::env::var("SPINY_SCAN").unwrap_or_else(|_| r"C:\Program Files\Git\usr\bin".into()));
+    let mut n = 0;
+    engine::scan(engine::walk(vec![dir]), &sigs, None, &HashSet::new(), &std::sync::atomic::AtomicBool::new(false), |_, _| n += 1, |_| {});
+    println!("scanned {n} files, ram {} MB", ram_mb());
+    drop(sigs);
+    let dropped = ram_mb();
+    println!("before {before} MB, loaded {loaded} MB, dropped {dropped} MB");
+    assert!(dropped < before + 100, "{dropped} MB kept after the scan");
+}
