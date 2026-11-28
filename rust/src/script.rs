@@ -20,7 +20,9 @@ const RULES: &[(&str, bool, &[&str])] = &[
     // ClickFix's `iex(irm url)`; only suspicious: scoop, bun and uv install the same way
     ("Downloads and runs code", false, &["iex", "irm http"]),
     ("Downloads and runs code", false, &["iex", "(irm "]),
-    ("Downloads and runs code", false, &["iex", "iwr "]),
+    // piped, not merely nearby: editors' PowerShell alias lists hold "iex ... irm ise iwmi iwr"
+    ("Downloads and runs code", false, &["| iex", "iwr "]),
+    ("Downloads and runs code", false, &["| iex", "irm "]),
     ("Downloads and runs code", false, &["invoke-expression", "invoke-restmethod"]),
     ("Downloads and runs code", false, &["bitsadmin", "/transfer"]),
     ("Downloads and runs code", false, &["certutil", "-urlcache"]),
