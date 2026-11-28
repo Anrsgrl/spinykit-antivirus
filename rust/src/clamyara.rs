@@ -330,7 +330,7 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     let (name, tdb, logic, subs) = (p[0], p[1], p[2], &p[3..]);
     let mut conds = vec![];
     let norm = tdb.split(',').any(|kv| matches!(kv, "Target:3" | "Target:4" | "Target:7"));
-    let mut member = false;
+    let (mut member, mut container) = (false, String::new());
     for kv in tdb.split(',') {
         let (k, v) = kv.split_once(':')?;
         match k {
@@ -344,9 +344,12 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
                 let (a, b) = v.split_once('-').unwrap_or((v, v));
                 conds.push(format!("pe.number_of_sections >= {} and pe.number_of_sections <= {}", a.parse::<u64>().ok()?, b.parse::<u64>().ok()?));
             }
-            // only for files inside a ZIP/OLE/mail/PDF...: these go to a set that scans archive members only
-            // shortcut: the container's type isn't checked (any archive member qualifies); check it if they misfire
-            "Container" if !norm => member = true,
+            // only for files inside a ZIP/OLE/mail/PDF...: these go to a set that scans archive members only, and
+            // count only when the member came out of that type (meta `container`)
+            "Container" if !norm => {
+                member = true;
+                if v != "CL_TYPE_ANY" { container = format!("container = \"{}\" ", quote(v)) }
+            }
             _ => return None, // IconGroup...: needs ClamAV's context
         }
     }
@@ -385,7 +388,7 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     for t in triggers { logic = format!("({logic}) and {t}") }
     conds.push(format!("({logic})"));
     let kind = if norm { "norm" } else if member { "member" } else { "clam" };
-    Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
+    Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" {container}strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
 }
 
 /// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
