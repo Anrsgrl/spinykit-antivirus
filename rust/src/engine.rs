@@ -541,7 +541,21 @@ fn engine_hits(data: &[u8], ext: &str, sigs: &Sigs, scanner: &mut Scanners) -> V
             hits.extend(found);
         }
     }
-    hits.extend(crate::docs::check(data));
+    if crate::docs::is_pdf(data) {
+        // compressed streams hide scripts and the names of the actions that run them
+        let parts = crate::docs::pdf_parts(data);
+        let inner = &parts.inflated;
+        if !inner.is_empty() {
+            let found: Vec<String> = yara_names(scanner, inner).into_iter().filter(|h| !h.starts_with('~')).map(|h| format!("{h} (inside PDF)")).collect();
+            hits.extend(found);
+            hits.extend(crate::script::check(&inner[..inner.len().min(4 << 20)]));
+        }
+        hits.extend(crate::docs::check_pdf(data, &parts));
+    } else {
+        hits.extend(crate::docs::check(data));
+    }
+    let mut seen = HashSet::new();
+    hits.retain(|h| seen.insert(h.clone()));
     hits
 }
 
@@ -612,6 +626,20 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
         let found = std::fs::create_dir_all(data_dir()).and_then(|_| std::fs::write(&tmp, data))
             .map(|_| scan_packed(&tmp, shown, sigs, scanner, depth)).unwrap_or_default();
         let _ = std::fs::remove_file(&tmp);
+        return found;
+    }
+    // files attached to a PDF or OneNote section are checked like archive members
+    let files = crate::docs::embedded(data);
+    if !files.is_empty() {
+        let mut found = vec![];
+        for (name, bytes) in files {
+            if !take(bytes.len() as u64) {
+                break;
+            }
+            let (mext, inner) = (ext_of(&name), format!("{shown} > {name}"));
+            found.extend(member_findings(&bytes, &mext, &inner, sigs, scanner));
+            found.extend(scan_bytes(&bytes, &mext, &inner, sigs, scanner, depth + 1));
+        }
         return found;
     }
     match sfx(data) {
@@ -909,7 +937,7 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             }
         } else if PACKED_EXT.contains(&ext.as_str()) {
             found.extend(scan_packed(path, &shown, sigs, scanner, depth));
-        } else if (ext == ".exe" || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
+        } else if ([".exe", ".pdf", ".one"].contains(&ext.as_str()) || crate::mail::MAIL_EXT.contains(&ext.as_str())) && entry.size <= MAX_BYTES {
             if let Ok(map) = File::open(path).and_then(|f| view(&f, sys::can_vanish(path))) {
                 found.extend(scan_bytes(&map, &ext, &shown, sigs, scanner, depth));
             }
