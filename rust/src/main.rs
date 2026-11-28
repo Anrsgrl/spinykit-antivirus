@@ -500,10 +500,19 @@ impl App {
                 if !self.setting("usb") {
                     continue;
                 }
-                let sigs = if update::has_body_rules(&data_dir()) { Arc::new(update::load_sigs(&data_dir(), true)) } else { self.sigs() };
-                let ignored = store::load_ignore(&data_dir().join("ignore.json"));
                 let mut found = engine::drive_findings(&root);
-                engine::scan(engine::drive_files(&root), &sigs, None, &ignored, &AtomicBool::new(false), |_, _| {}, |f| found.push(f));
+                let files: Vec<PathBuf> = engine::drive_files(&root).collect();
+                // with ClamAV's body rules in a child process, so their ~1 GB is gone once the drive is checked
+                // shortcut: the child checks files one by one (no worker threads); parallelize check_mode if big drives drag
+                let deep = update::has_body_rules(&data_dir())
+                    .then(|| deep_check(&files.iter().map(|p| (p.clone(), false)).collect::<Vec<_>>())).flatten();
+                match deep {
+                    Some(results) => found.extend(results.into_iter().flat_map(|(_, _, f)| f)),
+                    None => {
+                        let ignored = store::load_ignore(&data_dir().join("ignore.json"));
+                        engine::scan(files.into_iter(), &self.sigs(), None, &ignored, &AtomicBool::new(false), |_, _| {}, |f| found.push(f));
+                    }
+                }
                 let list: Vec<Value> = found.iter().map(|f| json!([f.kind, f.name, f.path])).collect();
                 let threats = found.iter().filter(|f| f.kind == "threat").count();
                 self.alert(list, Some(format!("USB drive {} checked: {threats} threats, {} suspicious", root.display(), found.len() - threats)));
