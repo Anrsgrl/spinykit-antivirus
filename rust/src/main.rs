@@ -658,6 +658,14 @@ fn main() -> wry::Result<()> {
         settings: Mutex::new(settings), notes: Mutex::new(()), proxy: Mutex::new(event_loop.create_proxy()),
     });
     let _ = std::fs::remove_file(data_dir().join("cache.json")); // old Python in-RAM cache
+    // archive scratch files of scans that were killed mid-file; an hour old so a running --check keeps its own
+    for e in std::fs::read_dir(data_dir()).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 3600));
+        if old && (n.starts_with("inner-") || n.starts_with("unpack-")) {
+            let _ = std::fs::remove_file(e.path()).or_else(|_| std::fs::remove_dir_all(e.path()));
+        }
+    }
     {
         let app = app.clone();
         std::thread::spawn(move || {
