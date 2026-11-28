@@ -124,7 +124,7 @@ impl App {
             "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
             "deep": if update::has_body_rules(&data_dir()) { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
-            "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0,
+            "release": meta["rules"], "updated": updated, "stale": now() - updated > 86400.0 || sigs.rules.is_none(), // no rules (deleted, quarantined): fetch again
             "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
             "windows": true,
             "due": s["daily"].as_bool().unwrap_or(false) && now() - s["last_quick"].as_f64().unwrap_or(0.0) > 86400.0,

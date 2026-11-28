@@ -155,12 +155,12 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         std::fs::rename(&tmp, dir.join(name)).map_err(e)
     };
     save("hashes.txt", (hashes.iter().cloned().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
-    save("rules.yrx", &rules.serialize().map_err(|x| x.to_string())?)?;
+    save("rules.yrx", &seal(&rules)?)?;
     if let Some((ext, _)) = &extended {
-        save("extended.yrx", &ext.serialize().map_err(|x| x.to_string())?)?;
+        save("extended.yrx", &seal(ext)?)?;
     }
     // "c2": the converter's version, bump it when clamyara converts more, so the body rules get rebuilt
-    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c6", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
+    let clam_ver = cvd_version(&dir.join(r"clamav\main.cvd")).and_then(|m| Ok(format!("{m}-{}|c8", cvd_version(&dir.join(r"clamav\daily.cvd"))?)));
     let old_meta = read_json(&dir.join("version.json"));
     let clam = if clam_ver.as_ref().ok().is_some_and(|v| old_meta["clam_body_ver"] == v.as_str()) && has_body_rules(dir) {
         Err(io::Error::other("unchanged")) // same ClamAV databases as last time: keep the compiled parts
@@ -214,13 +214,13 @@ fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
         let (set, rest): (Vec<&str>, Vec<&str>) = small.into_iter().partition(|l| l.starts_with(prefix));
         small = rest;
         let (rules, _) = compile_rules(&format!("{imports}{}", set.iter().map(|l| format!("{l}\n")).collect::<String>()));
-        std::fs::write(dir.join(file), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+        std::fs::write(dir.join(file), seal(&rules)?).map_err(|x| x.to_string())?;
     }
     let parts = lines.chunks(70_000).count();
     for (i, part) in lines.chunks(70_000).enumerate() {
         let text: String = part.iter().map(|l| format!("{l}\n")).collect();
         let (rules, _) = compile_rules(&format!("{imports}{text}"));
-        std::fs::write(dir.join(format!("body-{i}.yrx.tmp")), rules.serialize().map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+        std::fs::write(dir.join(format!("body-{i}.yrx.tmp")), seal(&rules)?).map_err(|x| x.to_string())?;
     }
     for i in 0..parts {
         std::fs::rename(dir.join(format!("body-{i}.yrx.tmp")), dir.join(format!("body-{i}.yrx"))).map_err(|x| x.to_string())?;
@@ -232,12 +232,39 @@ fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
     Ok(())
 }
 
+const SEALED: &[u8] = b"SPKR2";
+
+// XOR with a position-dependent key stream, 8 bytes per step (300 MB in well under a second); seals and unseals
+fn scramble(b: &mut [u8]) {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for chunk in b.chunks_mut(8) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        for (c, k) in chunk.iter_mut().zip(x.to_le_bytes()) { *c ^= k }
+    }
+}
+
+/// Compiled rules as written to disk: scrambled, because they hold malware strings verbatim and other antivirus
+/// programs (Windows Defender) quarantine them otherwise. Not secrecy, only so no byte pattern matches.
+fn seal(rules: &yara_x::Rules) -> Result<Vec<u8>, String> {
+    let mut b = rules.serialize().map_err(|x| x.to_string())?;
+    scramble(&mut b);
+    Ok([SEALED, &b].concat())
+}
+
+fn unseal(mut b: Vec<u8>) -> Vec<u8> {
+    if b.starts_with(SEALED) {
+        b.drain(..SEALED.len());
+        scramble(&mut b);
+    }
+    b // older, unsealed files load as they are
+}
+
 /// `deep` also loads the ClamAV body/logical rules (manual scans only).
 pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     // ClamAV's body rules need ~800 MB; on a PC short of memory scan with the rest instead of pushing it into swap
     let deep = deep && crate::sys::free_ram_mb() >= 1500;
     let known = Known::parse(&std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_else(|_| BUNDLED_HASHES.into()));
-    let load = |name: &str| match std::fs::read(dir.join(name)).map(|b| yara_x::Rules::deserialize(&b)) {
+    let load = |name: &str| match std::fs::read(dir.join(name)).map(|b| yara_x::Rules::deserialize(&unseal(b))) {
         Ok(Ok(r)) => Some(r),
         Ok(Err(e)) => { eprintln!("{name}: {e}"); None }
         Err(e) => { eprintln!("{name}: {e}"); None }
@@ -275,4 +302,18 @@ pub fn cloud_lookup(sha1s: &[String]) -> io::Result<HashMap<String, String>> {
         }
     }
     Ok(bad)
+}
+
+#[cfg(test)]
+mod seal_tests {
+    #[test]
+    fn rule_files_hide_their_strings_and_load_back() {
+        let rules = yara_x::compile(r#"rule t { strings: $a = "EVIL_MARKER_STRING" condition: $a }"#).unwrap();
+        let sealed = super::seal(&rules).unwrap();
+        assert!(!sealed.windows(18).any(|w| w == b"EVIL_MARKER_STRING"));
+        let back = yara_x::Rules::deserialize(super::unseal(sealed)).unwrap();
+        assert_eq!(yara_x::Scanner::new(&back).scan(b"xx EVIL_MARKER_STRING").unwrap().matching_rules().count(), 1);
+        // files written before sealing still load
+        assert!(yara_x::Rules::deserialize(super::unseal(rules.serialize().unwrap())).is_ok());
+    }
 }
