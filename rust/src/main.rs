@@ -299,6 +299,13 @@ impl App {
         let hosts = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\drivers\etc\hosts");
         let mut tamper = if what == "quick" { engine::tamper_findings(&hosts, "", "Root") } else { vec![] };
         tamper.extend(sig_findings(&sigs));
+        if what == "quick" {
+            let hist = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt");
+            if let Ok(b) = std::fs::read(&hist) {
+                let tail = &b[b.len().saturating_sub(1 << 20)..]; // the last ~1 MB: recent commands
+                tamper.extend(engine::history_findings(&String::from_utf8_lossy(tail), &hist.to_string_lossy()));
+            }
+        }
         let autostart_found = engine::autostart_findings(&autostart, &ignored).into_iter()
             .chain(engine::persistence_findings(&persist, &ignored)).chain(tamper);
         for f in autostart_found {

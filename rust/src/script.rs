@@ -17,6 +17,11 @@ const RULES: &[(&str, bool, &[&str])] = &[
     ("Downloads and runs code", true, &["downloadstring", "invoke-expression"]),
     ("Downloads and runs code", false, &["downloadfile", "start-process"]),
     ("Downloads and runs code", false, &["invoke-webrequest", "start-process"]),
+    // ClickFix's `iex(irm url)`; only suspicious: scoop, bun and uv install the same way
+    ("Downloads and runs code", false, &["iex", "irm http"]),
+    ("Downloads and runs code", false, &["iex", "(irm "]),
+    ("Downloads and runs code", false, &["iex", "iwr "]),
+    ("Downloads and runs code", false, &["invoke-expression", "invoke-restmethod"]),
     ("Downloads and runs code", false, &["bitsadmin", "/transfer"]),
     ("Downloads and runs code", false, &["certutil", "-urlcache"]),
     ("Runs a remote script with mshta", true, &["mshta", "http"]),

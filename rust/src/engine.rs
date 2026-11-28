@@ -1452,6 +1452,20 @@ pub fn drive_findings(root: &Path) -> Vec<Finding> {
     out
 }
 
+/// Commands typed or pasted into PowerShell (PSReadLine history), one line at a time: ClickFix pages also say
+/// "open Terminal and paste". shortcut: threat rules only, since the history keeps every old line and a dev's
+/// `irm get.scoop.sh | iex` would come back each scan; remember reported lines to also show suspicious ones.
+pub fn history_findings(text: &str, shown: &str) -> Vec<Finding> {
+    let mut out = vec![];
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        for h in crate::script::check(line.as_bytes()).into_iter().filter(|h| h.starts_with("Script:")) {
+            let cmd: String = line.trim().chars().take(200).collect();
+            out.push(finding("suspicious", format!("{h} (typed in PowerShell: {cmd})"), shown));
+        }
+    }
+    out
+}
+
 pub fn persistence_findings(entries: &[sys::Persist], ignored: &HashSet<String>) -> Vec<Finding> {
     let mut out = vec![];
     for e in entries {
