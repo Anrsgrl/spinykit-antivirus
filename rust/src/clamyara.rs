@@ -255,6 +255,59 @@ fn offset_cond(off: &str, s: &str) -> Option<String> {
     Some(if shift == 0 { format!("${s} at {at}") } else { format!("${s} in ({at}..{at} + {shift})") })
 }
 
+/// A weak YARA hex string (as hex_to_yara writes it; a part between jumps with no run of 3 fixed bytes) that is only wanted at offset `at`,
+/// as byte tests there. As a string YARA would search the whole file for, say, "00 00" and check every hit: one
+/// such ClamAV rule cost more than all other 70k rules of its part. Exact: bytes, ??, ~XX, [n] and one [a-b] jump.
+fn bytes_at(y: &str, at: u64) -> Option<String> {
+    let (mut run, mut best, mut weakest, mut pos) = (0, 0, u32::MAX, at);
+    let (mut fixed, mut moved, mut gap) = (vec![], vec![], None);
+    for t in y.split_whitespace() {
+        let (byte, not) = match t.strip_prefix('~') { Some(b) => (b, true), None => (t, false) };
+        if byte.len() == 2 && byte.bytes().all(|c| c.is_ascii_hexdigit()) {
+            run = if not { 0 } else { run + 1 };
+            best = best.max(run);
+            let test = format!("uint8({pos}{}) {} 0x{byte}", if gap.is_some() { " + g" } else { "" }, if not { "!=" } else { "==" });
+            if gap.is_some() { moved.push(test) } else { fixed.push(test) }
+            pos += 1;
+        } else if t == "??" {
+            run = 0;
+            pos += 1;
+        } else {
+            run = 0;
+            let jump = t.strip_prefix('[')?.strip_suffix(']')?;
+            match jump.split_once('-') {
+                None => pos += jump.parse::<u64>().ok()?,
+                Some((a, b)) if gap.is_none() && !b.is_empty() => {
+                    let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
+                    (weakest, best) = (weakest.min(best), 0); // YARA searches each part around a jump on its own
+                    pos += a;
+                    gap = Some(b - a);
+                }
+                _ => return None, // a second or open-ended jump, nibbles, alternatives: keep the string
+            }
+        }
+    }
+    if weakest.min(best) >= 3 || fixed.is_empty() && moved.is_empty() { return None }
+    if let Some(n) = gap.filter(|_| !moved.is_empty()) {
+        fixed.push(format!("for any g in (0..{n}): ({})", moved.join(" and ")));
+    }
+    Some(format!("({})", fixed.join(" and ")))
+}
+
+/// `$sK` in a condition replaced by `with` (not `$sK0`...).
+fn subst(cond: &str, k: usize, with: &str) -> String {
+    let var = format!("$s{k}");
+    let mut out = String::new();
+    let mut rest = cond;
+    while let Some(i) = rest.find(&var) {
+        let after = &rest[i + var.len()..];
+        out.push_str(&rest[..i]);
+        if after.starts_with(|c: char| c.is_ascii_digit()) { out.push_str(&var) } else { out.push_str(with) }
+        rest = after;
+    }
+    out + rest
+}
+
 /// One .ndb line → YARA rule text.
 pub fn ndb_rule(line: &str, id: usize) -> Option<String> {
     let p: Vec<&str> = line.split(':').collect();
@@ -265,6 +318,9 @@ pub fn ndb_rule(line: &str, id: usize) -> Option<String> {
     if norm && off != "*" { return None } // offsets in the normalized text: not tracked
     let pos = offset_cond(off, "a")?;
     let y = hex_to_yara(hex, if off == "*" { 4 } else { 2 })?;
+    if let Some(b) = off.parse::<u64>().ok().and_then(|at| bytes_at(&y, at)) {
+        return Some(format!("rule clam_{id} {{ meta: clam = \"{}\" condition: {cond} and {b} }}\n", quote(name)));
+    }
     Some(format!("rule {}_{id} {{ meta: clam = \"{}\" strings: $a = {{ {y} }} condition: {cond} and {pos} }}\n", if norm { "norm" } else { "clam" }, quote(name)))
 }
 
@@ -350,9 +406,12 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
             _ => return None, // IconGroup...: needs ClamAV's context
         }
     }
+    if subs.is_empty() { return None }
+    let mut logic = expr(logic, subs.len())?;
     let mut strings = String::new();
     let mut positions = vec![];
     let mut triggers = vec![];
+    let mut inline = vec![]; // weak subsigs at a fixed offset, tested byte by byte instead of searched for
     for (k, sub) in subs.iter().enumerate() {
         // PCRE subsig: Trigger/regex/flags, true when the regex matches and the trigger expression holds
         if let Some((trigger, rest)) = sub.split_once('/') {
@@ -366,15 +425,21 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
         let (off, hex) = match sub.rsplit_once(':') { Some((o, h)) => (o, h), None => ("*", sub) };
         let min = if off == "*" { 3 } else { 2 }; // other subsigs and the logic narrow it down further
         if mods.is_empty() {
-            strings.push_str(&format!("$s{k} = {{ {} }} ", hex_to_yara(hex, min)?));
+            let y = hex_to_yara(hex, min)?;
+            // only where the logic doesn't count it (#sK) and a trigger can't name it
+            let counted = logic.match_indices(&format!("#s{k}")).any(|(i, m)| !logic[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
+            if let Some(b) = off.parse::<u64>().ok().filter(|_| !norm && !counted && !subs.iter().any(|s| s.contains('/'))).and_then(|at| bytes_at(&y, at)) {
+                inline.push((k, b));
+                continue;
+            }
+            strings.push_str(&format!("$s{k} = {{ {y} }} "));
         } else {
             strings.push_str(&format!("$s{k} = {} ", text_string(hex, mods, min)?));
         }
         let pos = offset_cond(off, &format!("s{k}"))?;
         if pos != format!("$s{k}") { positions.push(pos) }
     }
-    if subs.is_empty() { return None }
-    let mut logic = expr(logic, subs.len())?;
+    for (k, b) in &inline { logic = subst(&logic, *k, b) }
     if norm && !positions.is_empty() { return None } // offsets in the normalized text: not tracked
     if !positions.is_empty() {
         // anchored subsigs must match at their offset; ClamAV counts them only there
@@ -385,7 +450,8 @@ pub fn ldb_rule(line: &str, id: usize) -> Option<String> {
     for t in triggers { logic = format!("({logic}) and {t}") }
     conds.push(format!("({logic})"));
     let kind = if norm { "norm" } else if member { "member" } else { "clam" };
-    Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" strings: {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
+    let strings = if strings.is_empty() { strings } else { format!("strings: {strings}") };
+    Some(format!("rule {kind}_{id} {{ meta: clam = \"{}\" {strings}condition: {} }}\n", quote(name), conds.join(" and ")))
 }
 
 /// All convertible .ndb/.ldb signatures of main.cvd + daily.cvd as one YARA source, and how many converted.
@@ -424,6 +490,28 @@ pub fn convert(cvd_dir: &std::path::Path) -> std::io::Result<(String, usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_anchored_subsigs_are_byte_tests() {
+        // "00 00 ... !(00) {0-512} PE\0\0" at offset 0: searched for, "00 00" made one rule cost seconds per big file
+        let rule = ldb_rule("Win.Test-3;Engine:51-255,Target:0;0&1;0:0000{58}!(00){0-512}50450000;4142434445", 1).unwrap();
+        assert!(!rule.contains("$s0 =") && rule.contains("for any g in (0..512)"), "{rule}");
+        let rules = yara_x::compile(rule.as_str()).unwrap();
+        let hits = |d: &[u8]| yara_x::Scanner::new(&rules).scan(d).unwrap().matching_rules().count();
+        let file = |lead: &[u8], gap: usize| [lead, &[0, 0], &[7; 58], &[1], &vec![9; gap], b"PE\0\0ABCDE"].concat();
+        assert_eq!(hits(&file(b"", 0)), 1);
+        assert_eq!(hits(&file(b"", 512)), 1);
+        assert_eq!(hits(&file(b"", 513)), 0); // gap too long
+        assert_eq!(hits(&file(b"x", 3)), 0); // not at offset 0
+        let mut zero = file(b"", 3);
+        zero[60] = 0; // the !(00) byte
+        assert_eq!(hits(&zero), 0);
+        // counted subsigs keep their string; strong anchored ones too
+        assert!(ldb_rule("Win.Test-4;Engine:51-255,Target:0;0>1&1;0:0000;4142434445", 2).unwrap().contains("$s0 ="));
+        assert!(ldb_rule("Win.Test-5;Engine:51-255,Target:0;0&1;0:4d5a9000;4142434445", 3).unwrap().contains("$s0 ="));
+        let ndb = ndb_rule("Win.Test-6:0:0:4d5a{2}50", 4).unwrap();
+        assert!(!ndb.contains("strings") && yara_x::compile(ndb.as_str()).is_ok(), "{ndb}");
+    }
 
     #[test]
     fn pcre_subsigs() {
