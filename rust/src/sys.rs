@@ -762,3 +762,14 @@ pub fn free_ram_mb() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return u64::MAX }
     m.ullAvailPhys >> 20
 }
+
+/// Puts a hidden window on the taskbar minimized, without it ever showing on screen or taking focus (cloaked
+/// through the minimize animation): how "start with Windows" opens.
+pub fn show_minimized_quietly(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    let cloak = |on: i32| unsafe { DwmSetWindowAttribute(hwnd as _, DWMWA_CLOAK as u32, &on as *const i32 as *const c_void, 4) };
+    cloak(1);
+    unsafe { ShowWindow(hwnd as _, SW_SHOWMINNOACTIVE) };
+    cloak(0);
+}

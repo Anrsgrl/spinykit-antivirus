@@ -723,14 +723,21 @@ fn main() -> wry::Result<()> {
         });
     }
 
+    let minimized = std::env::args().any(|a| a == "--minimized");
     let window = WindowBuilder::new()
         .with_title("Spinykit Antivirus")
         .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 740.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(1000.0, 660.0))
+        .with_visible(!minimized)
         .build(&event_loop)
         .expect("window");
-    if std::env::args().any(|a| a == "--minimized") {
-        window.set_minimized(true); // started with Windows: stay out of the way
+    // started with Windows: straight to the taskbar, never on screen or focused. tao's own show/minimize calls
+    // activate the window, so Windows shows it; tao still thinks it hidden (and would hide it again on its next
+    // state change) until the user first opens it, when `synced` tells tao it is visible.
+    let mut synced = !minimized;
+    if minimized {
+        use tao::platform::windows::WindowExtWindows;
+        sys::show_minimized_quietly(window.hwnd());
     }
 
     let mut context = WebContext::new(Some(data_dir().join("webview")));
@@ -775,6 +782,10 @@ fn main() -> wry::Result<()> {
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+            Event::WindowEvent { event: WindowEvent::Focused(true), .. } if !synced => {
+                synced = true;
+                window.set_visible(true); // already on screen and active: only tao's record changes
+            }
             _ => {}
         }
     });
