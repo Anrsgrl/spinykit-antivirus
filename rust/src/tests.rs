@@ -1567,8 +1567,21 @@ fn sideloaded_and_force_installed_extensions() {
         "dddd": {"location": 8, "path": "C:/Users/x/AppData/Local/chrome_ext"},
         "eeee": {}
     }}});
-    let got: Vec<String> = sys::sideloaded_extensions("Chrome Default", &prefs).into_iter().map(|p| p.source).collect();
+    let none = std::collections::HashMap::new();
+    let got: Vec<String> = sys::sideloaded_extensions("Chrome Default", &prefs, &none).into_iter().map(|p| p.source).collect();
     assert_eq!(got, ["Browser extension: My dev ext (cccc) in Chrome Default", "Browser extension: dddd (dddd) in Chrome Default"]);
+    // a store extension on the known-bad list is a threat, named from the list when its manifest has no name
+    let bad = std::collections::HashMap::from([("aaaa".to_string(), "Evil Coupons".to_string())]);
+    let got = sys::sideloaded_extensions("Chrome Default", &prefs, &bad);
+    let evil = got.iter().find(|p| p.source.contains("(aaaa)")).unwrap();
+    assert_eq!(evil.alarm.unwrap().0, "threat");
+    assert!(evil.source.contains("Store one")); // manifest name wins
+    // the list: Chromium ids of malicious/compromised rows; quoted commas, "sensitive" rows and Firefox ids are skipped
+    let csv = "browser_extension,browser_extension_id_wildcard,browser_extension_id,metadata_category,metadata_type,x\n\
+               \"Coupons, Deals\",\"*x*\",aaaabbbbccccddddeeeeffffgggghhhh,malware,malicious,\n\
+               Wallet,*y*,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,cryptocurrency,sensitive,\n\
+               FF,*z*,addon@example.com,malware,malicious,\n";
+    assert_eq!(crate::update::bad_extensions(csv), ["aaaabbbbccccddddeeeeffffgggghhhh\tCoupons, Deals"]);
     assert!(sys::forced_from_outside("abc;https://evil.example/update.xml"));
     assert!(!sys::forced_from_outside("abc;https://clients2.google.com/service/update2/crx"));
     assert!(!sys::forced_from_outside("abc;https://edge.microsoft.com/extensionwebstorebase/v1/crx"));

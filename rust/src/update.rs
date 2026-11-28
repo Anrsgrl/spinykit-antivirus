@@ -15,6 +15,8 @@ const HASH_URLS: [&str; 2] = [
     "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-ab.txt",
 ];
 const YARA_RELEASE: &str = "https://api.github.com/repos/YARAHQ/yara-forge/releases/latest";
+/// Known-bad browser extensions (malware, hijacked store extensions) collected from researchers' reports.
+const EXTENSIONS_URL: &str = "https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/Browser%20Extensions/browser_extensions_list.csv";
 const CLOUD_URL: &str = "https://hashlookup.circl.lu/bulk/sha1";
 pub const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 const BUNDLED_HASHES: &str = include_str!("../../hashes.txt");
@@ -113,6 +115,33 @@ pub fn update_clam(dir: &Path) -> io::Result<(String, String, usize)> {
 
 /// Downloads the hash list, YARA Forge core/extended rules and ClamAV, validates them, then swaps them in atomically.
 /// Every SHA-256 (64 hex digits) in a hash list or CSV, lowercase.
+/// "<id>\t<name>" lines for the Chromium extensions the list calls malicious, compromised, phishing or deceptive.
+/// Its "sensitive" rows (wallets, password managers) are real products it only watches, so they are left out.
+pub fn bad_extensions(csv: &str) -> Vec<String> {
+    let fields = |line: &str| -> Vec<String> {
+        let (mut out, mut cur, mut quoted) = (vec![], String::new(), false);
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ',' if !quoted => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+        out
+    };
+    let mut out: Vec<String> = csv.lines().skip(1).filter_map(|l| {
+        let f = fields(l);
+        let (name, id, kind) = (f.first()?, f.get(2)?, f.get(4)?);
+        let chromium = id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
+        (chromium && ["malicious", "compromised", "phishing", "deceptive"].contains(&kind.as_str()))
+            .then(|| format!("{id}\t{}", name.replace(['\t', '\n'], " ")))
+    }).collect();
+    out.sort();
+    out.dedup_by(|a, b| a[..32] == b[..32]);
+    out
+}
+
 fn sha256_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_ascii_hexdigit()).filter(|h| h.len() == 64).map(str::to_lowercase).collect()
 }
@@ -166,6 +195,12 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     };
     save("hashes.txt", (hashes.iter().cloned().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
     save("rules.yrx", &seal(&rules)?)?;
+    if let Ok(csv) = fetch(EXTENSIONS_URL, None) { // best effort: a failure keeps the previous list
+        let list = bad_extensions(&String::from_utf8_lossy(&csv));
+        if list.len() > 500 {
+            save("extensions.txt", (list.join("\n") + "\n").as_bytes())?;
+        }
+    }
     if let Some((ext, _)) = &extended {
         save("extended.yrx", &seal(ext)?)?;
     }
@@ -277,7 +312,7 @@ pub fn sig_file_hashes(dir: &Path) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if (n == "hashes.txt" || n.ends_with(".yrx")) && let Ok(b) = std::fs::read(f.path()) {
+        if (n == "hashes.txt" || n == "extensions.txt" || n.ends_with(".yrx")) && let Ok(b) = std::fs::read(f.path()) {
             out.insert(n, json!(hex::encode(sha2::Sha256::digest(&b))));
         }
     }
@@ -299,6 +334,7 @@ pub fn load_sigs(dir: &Path, deep: bool) -> Sigs {
     };
     let hashes = std::fs::read(dir.join("hashes.txt")).ok();
     if let Some(b) = &hashes { check("hashes.txt", b) }
+    if let Ok(b) = std::fs::read(dir.join("extensions.txt")) { check("extensions.txt", &b) } // read by the quick scan
     let known = Known::parse(&hashes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|| BUNDLED_HASHES.into()));
     let load = |name: &str| match std::fs::read(dir.join(name)).inspect(|b| check(name, b)).map(|b| yara_x::Rules::deserialize(&unseal(b))) {
         Ok(Ok(r)) => Some(r),

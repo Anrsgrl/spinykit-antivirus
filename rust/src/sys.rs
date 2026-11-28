@@ -671,6 +671,8 @@ pub fn persistence_registry() -> Vec<Persist> {
             }
         }
     }
+    let bad: std::collections::HashMap<String, String> = std::fs::read_to_string(crate::store::data_dir().join("extensions.txt"))
+        .unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(i, n)| (i.into(), n.into())).collect();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     for browser in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave-Browser"] {
         let Ok(dirs) = std::fs::read_dir(local.join(browser).join("User Data")) else { continue };
@@ -679,7 +681,7 @@ pub fn persistence_registry() -> Vec<Persist> {
                 let Ok(text) = std::fs::read_to_string(profile.join(prefs)) else { continue };
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
                 let shown = format!("{browser} {}", profile.file_name().unwrap_or_default().to_string_lossy());
-                for p in sideloaded_extensions(&shown, &v) {
+                for p in sideloaded_extensions(&shown, &v, &bad) {
                     add(p.source, p.command, p.alarm);
                 }
             }
@@ -708,17 +710,18 @@ pub fn forced_from_outside(value: &str) -> bool {
 
 /// Extensions in a Chromium profile's (Secure) Preferences that no store installed: location 4 is "Load unpacked"
 /// (developer mode), 8 the --load-extension command line.
-pub fn sideloaded_extensions(profile: &str, prefs: &serde_json::Value) -> Vec<Persist> {
+pub fn sideloaded_extensions(profile: &str, prefs: &serde_json::Value, bad: &std::collections::HashMap<String, String>) -> Vec<Persist> {
     let Some(all) = prefs.pointer("/extensions/settings").and_then(|s| s.as_object()) else { return vec![] };
     all.iter().filter_map(|(id, e)| {
-        let why = match e["location"].as_u64()? {
-            4 => "Browser extension loaded unpacked (not from a store)",
-            8 => "Browser extension loaded from the command line (ChromeLoader-style)",
+        let (kind, why) = match (bad.contains_key(id), e["location"].as_u64()) {
+            (true, _) => ("threat", "Known malicious browser extension (remove it in the browser)"),
+            (_, Some(4)) => ("suspicious", "Browser extension loaded unpacked (not from a store)"),
+            (_, Some(8)) => ("suspicious", "Browser extension loaded from the command line (ChromeLoader-style)"),
             _ => return None,
         };
-        let name = e.pointer("/manifest/name").and_then(|n| n.as_str()).unwrap_or(id);
+        let name = e.pointer("/manifest/name").and_then(|n| n.as_str()).or(bad.get(id).map(String::as_str)).unwrap_or(id);
         let path = e["path"].as_str().unwrap_or_default().to_string();
-        Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: path, alarm: Some(("suspicious", why)) })
+        Some(Persist { source: format!("Browser extension: {name} ({id}) in {profile}"), command: path, alarm: Some((kind, why)) })
     }).collect()
 }
 
