@@ -182,6 +182,18 @@ fn quarantine_restore_forget() {
     assert!(store::load_ignore(&ignore).contains(&hex::encode(Sha256::digest(BAD))));
     assert!(store::list_quarantine(&q).is_empty());
 
+    // items quarantined by older versions (one-byte XOR, no "v") still come back; a damaged copy doesn't
+    let sha = hex::encode(Sha256::digest(BAD));
+    std::fs::write(q.join("old.bin"), BAD.iter().map(|b| b ^ 0x5A).collect::<Vec<u8>>()).unwrap();
+    store::write_json(&q.join("old.json"), &serde_json::json!({"path": d.join("old.bin"), "sha256": sha})).unwrap();
+    store::restore("old", &q, &ignore).unwrap();
+    assert_eq!(std::fs::read(d.join("old.bin")).unwrap(), BAD);
+    std::fs::write(q.join("bent.bin"), b"not it").unwrap();
+    store::write_json(&q.join("bent.json"), &serde_json::json!({"path": d.join("bent.bin"), "sha256": sha, "v": 2})).unwrap();
+    assert!(store::restore("bent", &q, &ignore).is_err());
+    assert!(!d.join("bent.bin").exists());
+    store::forget("bent", &q);
+
     // a finding inside an archive moves the whole archive
     std::fs::write(d.join("a.zip"), b"zip").unwrap();
     let qid = store::quarantine(&format!("{} > x.exe", d.join("a.zip").display()), "r", &q).unwrap();

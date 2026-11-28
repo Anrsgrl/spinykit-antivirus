@@ -30,8 +30,9 @@ pub fn write_json(path: &Path, value: &Value) -> io::Result<()> {
 
 // --- quarantine: files are stored XOR-scrambled so they can't run or be opened ------------
 
-fn scramble(data: &mut [u8]) {
-    data.iter_mut().for_each(|b| *b ^= 0x5A);
+// v2: a key stream (no repeating byte pattern another antivirus could still match); items without "v": one byte
+fn scramble(data: &mut [u8], v2: bool) {
+    if v2 { crate::update::scramble(data) } else { data.iter_mut().for_each(|b| *b ^= 0x5A) }
 }
 
 /// Moves a file into quarantine. For a finding inside an archive ("a.zip > x.exe") the whole archive moves.
@@ -43,7 +44,7 @@ pub fn quarantine(path: &str, reason: &str, qdir: &Path) -> io::Result<String> {
     let qid = format!("{}-{}", (now() * 1000.0) as u64, &digest[..12]);
     std::fs::create_dir_all(qdir)?;
     let size = data.len();
-    scramble(&mut data);
+    scramble(&mut data, true);
     std::fs::write(qdir.join(format!("{qid}.bin")), &data)?;
     // a running copy would keep the file locked and do harm: stop it (only processes that are this very file)
     let me = std::process::id();
@@ -64,7 +65,7 @@ pub fn quarantine(path: &str, reason: &str, qdir: &Path) -> io::Result<String> {
         return Err(io::Error::other(format!("Could not move {name}: close any program using it and try again")));
     }
     write_json(&qdir.join(format!("{qid}.json")),
-               &json!({"path": real, "reason": reason, "time": now(), "size": size, "sha256": digest, "autostart": autostart}))?;
+               &json!({"path": real, "reason": reason, "time": now(), "size": size, "sha256": digest, "autostart": autostart, "v": 2}))?;
     Ok(qid)
 }
 
@@ -97,7 +98,10 @@ pub fn restore(qid: &str, qdir: &Path, ignore_file: &Path) -> io::Result<String>
         std::fs::create_dir_all(parent)?;
     }
     let mut data = std::fs::read(qdir.join(format!("{qid}.bin")))?;
-    scramble(&mut data);
+    scramble(&mut data, meta["v"] == 2);
+    if hex::encode(Sha256::digest(&data)) != sha {
+        return Err(io::Error::other("Quarantined copy is damaged (another program may have changed it); not restored"));
+    }
     std::fs::write(&target, data)?;
     for e in meta["autostart"].as_array().into_iter().flatten() {
         if let (Some(root), Some(key), Some(name), Some(cmd)) = (e[0].as_str(), e[1].as_str(), e[2].as_str(), e[3].as_str()) {

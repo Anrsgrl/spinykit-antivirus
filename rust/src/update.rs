@@ -235,7 +235,7 @@ fn save_body_rules(dir: &Path, src: &str) -> Result<(), String> {
 const SEALED: &[u8] = b"SPKR2";
 
 // XOR with a position-dependent key stream, 8 bytes per step (300 MB in well under a second); seals and unseals
-fn scramble(b: &mut [u8]) {
+pub fn scramble(b: &mut [u8]) {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
     for chunk in b.chunks_mut(8) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
