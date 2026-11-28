@@ -37,6 +37,11 @@ pub fn hex_to_yara(sig: &str, min_bytes: usize) -> Option<String> {
             };
             push(&mut out, &jump);
             i = end + 1;
+        } else if c == '!' && b.get(i + 1) == Some(&b'(') && b.get(i + 4) == Some(&b')')
+            && sig.get(i + 2..i + 4).is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit())) {
+            // !(XX): any byte but XX (only the single-byte form; YARA's ~ takes one byte)
+            push(&mut out, &format!("~{}", sig[i + 2..i + 4].to_uppercase()));
+            i += 5;
         } else if c == '(' {
             let end = sig[i..].find(')')? + i;
             let alts: Option<Vec<String>> = sig[i + 1..end].split('|').map(|a| {
@@ -408,7 +413,11 @@ mod tests {
         assert_eq!(hex_to_yara("deadbe*ef00{4}aa{2-5}bb{-3}cc{6-}dd", 4).unwrap(), "DE AD BE [-] EF 00 [4] AA [2-5] BB [0-3] CC [6-] DD");
         assert_eq!(hex_to_yara("de(aa|bb)adbeef", 4).unwrap(), "DE ( AA | BB ) AD BE EF");
         assert_eq!(hex_to_yara("dea?ad?fbe", 4).unwrap(), "DE A? AD ?F BE");
-        assert!(hex_to_yara("de!(aa)adbeef", 4).is_none());
+        assert_eq!(hex_to_yara("de!(aa)adbeef", 4).unwrap(), "DE ~AA AD BE EF");
+        assert!(hex_to_yara("de!(aabb)adbeef", 4).is_none());
+        let r = yara_x::compile(r#"rule t { strings: $a = { DE ~AA AD BE EF } condition: $a }"#).unwrap();
+        assert_eq!(yara_x::Scanner::new(&r).scan(b"\xde\xab\xad\xbe\xef").unwrap().matching_rules().count(), 1);
+        assert_eq!(yara_x::Scanner::new(&r).scan(b"\xde\xaa\xad\xbe\xef").unwrap().matching_rules().count(), 0);
         assert!(hex_to_yara("deadbeef", 4).is_some());
         assert!(hex_to_yara("dead", 4).is_none()); // too short to search for anywhere
         assert!(hex_to_yara("4d5a", 2).is_some()); // fine when anchored
