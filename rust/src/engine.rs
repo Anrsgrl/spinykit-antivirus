@@ -564,8 +564,25 @@ fn clam_kind(name: &str) -> &'static str {
     if name.contains("PUA.") || name.starts_with("Suspicious ") { "suspicious" } else { "threat" }
 }
 
-/// Hash list, ClamAV and YARA for one archive member held in memory.
-fn member_findings(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Scanners) -> Vec<Finding> {
+/// ClamAV's type for a container we open (by the extension it is opened as), for Container-only rules; "" if unknown.
+fn clam_type(ext: &str) -> &'static str {
+    match ext {
+        ".zip" | ".jar" | ".apk" => "CL_TYPE_ZIP",
+        ".docx" | ".docm" | ".dotm" => "CL_TYPE_OOXML_WORD",
+        ".xlsx" | ".xlsm" | ".xltm" => "CL_TYPE_OOXML_XL",
+        ".pptx" | ".pptm" => "CL_TYPE_OOXML_PPT",
+        ".pdf" => "CL_TYPE_PDF",
+        ".eml" => "CL_TYPE_MAIL",
+        ".one" => "CL_TYPE_ONENOTE",
+        ".rar" => "CL_TYPE_RAR",
+        ".7z" => "CL_TYPE_7Z",
+        _ => "",
+    }
+}
+
+/// Hash list, ClamAV and YARA for one archive member held in memory; `container` is the extension of the file it
+/// came out of.
+fn member_findings(data: &[u8], ext: &str, container: &str, shown: &str, sigs: &Sigs, scanner: &mut Scanners) -> Vec<Finding> {
     if data.is_empty() {
         return vec![]; // an empty file can't be malware; some lists carry the empty-file hash
     }
@@ -577,7 +594,10 @@ fn member_findings(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &m
     let mut names: Vec<String> = sigs.clam.as_ref().map(|c| c.lookup(&sha256, &md5)).unwrap_or_default();
     names.extend(engine_hits(data, ext, sigs, scanner).into_iter().filter(|h| !h.starts_with('~')));
     if let Some(s) = &mut scanner.2 && let Ok(r) = s.scan(data) {
-        names.extend(r.matching_rules().map(|m| shown_name(&m)));
+        let ty = clam_type(container);
+        // a rule for ZIP members doesn't fire inside a PDF; one with no type fires in any container
+        let fits = |m: &yara_x::Rule| m.metadata().all(|(k, v)| k != "container" || matches!(v, yara_x::MetaValue::String(t) if !ty.is_empty() && t == ty));
+        names.extend(r.matching_rules().filter(fits).map(|m| shown_name(&m)));
     }
     for n in names {
         let shown_name = if n.contains(": ") { n.clone() } else { format!("ClamAV: {n}") };
@@ -632,12 +652,13 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
     let files = crate::docs::embedded(data);
     if !files.is_empty() {
         let mut found = vec![];
+        let container = if crate::docs::is_pdf(data) { ".pdf" } else { ".one" };
         for (name, bytes) in files {
             if !take(bytes.len() as u64) {
                 break;
             }
             let (mext, inner) = (ext_of(&name), format!("{shown} > {name}"));
-            found.extend(member_findings(&bytes, &mext, &inner, sigs, scanner));
+            found.extend(member_findings(&bytes, &mext, container, &inner, sigs, scanner));
             found.extend(scan_bytes(&bytes, &mext, &inner, sigs, scanner, depth + 1));
         }
         return found;
@@ -660,7 +681,7 @@ fn scan_mail(data: &[u8], shown_base: &str, sigs: &Sigs, scanner: &mut Scanners,
         let name = p.name.unwrap_or_else(|| format!("part{}{kind}", i + 1));
         let shown = format!("{shown_base} > {name}");
         let mext = ext_of(&name);
-        found.extend(member_findings(&p.body, &mext, &shown, sigs, scanner));
+        found.extend(member_findings(&p.body, &mext, ".eml", &shown, sigs, scanner));
         found.extend(scan_bytes(&p.body, &mext, &shown, sigs, scanner, depth + 1));
     }
     found
@@ -702,7 +723,7 @@ fn scan_zip<R: Read + Seek>(src: R, shown_base: &str, ext: &str, sigs: &Sigs, sc
         }
         let shown = format!("{shown_base} > {mname}");
         let mext = ext_of(&mname);
-        found.extend(member_findings(&data, &mext, &shown, sigs, scanner));
+        found.extend(member_findings(&data, &mext, ext, &shown, sigs, scanner));
         found.extend(scan_bytes(&data, &mext, &shown, sigs, scanner, depth + 1));
     }
     found

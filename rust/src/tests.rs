@@ -1167,3 +1167,26 @@ fn onenote_attachments_are_scanned() {
     std::fs::write(d.join("x.one"), &one).unwrap();
     assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [t("threat", "Test-Bad", "x.one > embedded1.bin")]);
 }
+
+#[test]
+fn container_signatures_need_their_container_type() {
+    let d = tmp();
+    let member = b"SPINY member payload";
+    std::fs::write(d.join("a.zip"), zip_bytes(&[("x.bin", member)])).unwrap();
+    // an Office document is a zip too, but ClamAV types it as OOXML: a ZIP-only rule stays quiet there
+    std::fs::write(d.join("b.docx"), zip_bytes(&[("word/embeddings/oleObject1.bin", member)])).unwrap();
+    let mut pdf = b"%PDF-1.7\n3 0 obj\n<</Type/Filespec/F(x.bin)/EF<</F 5 0 R>>>>\nendobj\n".to_vec();
+    pdf.extend(crate::docs::tests::flate_obj(5, "/Type/EmbeddedFile", member));
+    std::fs::write(d.join("c.pdf"), pdf).unwrap();
+    let zip_only = crate::clamyara::ldb_rule("Zip.Test-1;Engine:51-255,Container:CL_TYPE_ZIP,Target:0;0;5350494e59206d656d626572", 1).unwrap();
+    let any = crate::clamyara::ldb_rule("Any.Test-1;Engine:51-255,Container:CL_TYPE_ANY,Target:0;0;5350494e59206d656d626572", 2).unwrap();
+    assert!(zip_only.contains("container = \"CL_TYPE_ZIP\"") && !any.contains("container"));
+    let mut s = sigs(None);
+    s.member = Some(yara_x::compile(format!("{zip_only}{any}").as_str()).unwrap());
+    assert_eq!(run(&d, &s, None, &HashSet::new()), [
+        t("threat", "ClamAV: Any.Test-1", "a.zip > x.bin"),
+        t("threat", "ClamAV: Any.Test-1", "b.docx > word/embeddings/oleObject1.bin"),
+        t("threat", "ClamAV: Any.Test-1", "c.pdf > x.bin"),
+        t("threat", "ClamAV: Zip.Test-1", "a.zip > x.bin"),
+    ]);
+}
