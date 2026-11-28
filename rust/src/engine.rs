@@ -1098,12 +1098,17 @@ pub fn walk(roots: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> + Send {
     })
 }
 
+/// Threads a scan checks files on, each with its own Scanners.
+pub fn workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
+}
+
 /// Checks `paths` on all cores and calls `on_find` for each finding and `on_file(path, sha1 for programs)`.
 /// Only a few hundred paths are in flight at once, whatever the number of files.
 pub fn scan(paths: impl Iterator<Item = PathBuf> + Send, sigs: &Sigs, cache: Option<&Cache>, ignored: &HashSet<String>,
             stop: &AtomicBool, mut on_file: impl FnMut(&Path, Option<&str>), mut on_find: impl FnMut(Finding)) {
     let downloads = quick_dirs()[0].to_string_lossy().to_lowercase();
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let workers = workers();
     let (path_tx, path_rx) = crossbeam_channel::bounded::<PathBuf>(workers * 32);
     let (res_tx, res_rx) = crossbeam_channel::bounded(workers * 32);
     std::thread::scope(|s| {
