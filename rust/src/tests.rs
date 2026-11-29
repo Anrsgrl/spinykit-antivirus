@@ -772,11 +772,12 @@ fn more_bsdtar_formats() {
     let d = tmp();
     let src = tmp();
     std::fs::write(src.join("bad.bin"), BAD).unwrap();
-    for (name, args) in [("p.img", &["--format=iso9660"][..]), ("p.cpio", &["--format=cpio"]), ("p.xar", &["--format=xar"]), ("p.tar.zst", &["--zstd"])] {
+    for (name, args) in [("p.img", &["--format=iso9660"][..]), ("p.cpio", &["--format=cpio"]), ("p.xar", &["--format=xar"]), ("p.tar.zst", &["--zstd"]),
+                         ("p.zipx", &["--format=zip", "--options=zip:compression=store"])] {
         bsdtar(&d.join(name), args, &src, "bad.bin");
     }
     let paths: Vec<String> = run(&d, &sigs(None), None, &HashSet::new()).into_iter().map(|f| f.2).collect();
-    assert_eq!(paths, ["p.cpio > bad.bin", "p.img > bad.bin", "p.tar.zst > bad.bin", "p.xar > bad.bin"]);
+    assert_eq!(paths, ["p.cpio > bad.bin", "p.img > bad.bin", "p.tar.zst > bad.bin", "p.xar > bad.bin", "p.zipx > bad.bin"]);
 }
 
 #[test]
@@ -791,11 +792,19 @@ fn self_extractors_are_opened() {
                             ("r.exe", hex::decode(RAR_PLAIN).unwrap())] {
         std::fs::write(d.join(name), [&stub[..], &archive].concat()).unwrap();
     }
+    // a real zip self-extractor: the zip is written after the stub, so its offsets count from the start of the .exe
+    let mut cur = std::io::Cursor::new(stub.clone());
+    cur.set_position(stub.len() as u64);
+    let mut z = zip::ZipWriter::new(cur);
+    z.start_file("bad.bin", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+    z.write_all(BAD).unwrap();
+    std::fs::write(d.join("za.exe"), z.finish().unwrap().into_inner()).unwrap();
     std::fs::write(d.join("plain.exe"), &stub).unwrap();
     assert_eq!(run(&d, &sigs(None), None, &HashSet::new()), [
         t("threat", "Test-Bad", "r.exe > bad.bin"),
         t("threat", "Test-Bad", "s.exe > bad.bin"),
         t("threat", "Test-Bad", "z.exe > bad.bin"),
+        t("threat", "Test-Bad", "za.exe > bad.bin"),
     ]);
 }
 

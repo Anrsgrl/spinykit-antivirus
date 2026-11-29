@@ -31,7 +31,7 @@ const OFFICE_X: &[&str] = &[".docx", ".docm", ".xlsx", ".xlsm", ".xlsb", ".pptx"
 const CONTAINERS: &[&str] = &[".exe", ".pdf", ".one", ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot", ".msi", ".msp", ".msg", ".pub", ".vsd",
                             ".rtf", ".html", ".htm", ".svg", ".asar"];
 // bsdtar 3.8 (System32 tar.exe) reads all of these; .img is usually an ISO. It can't read .vhd, .msi or .arj.
-const PACKED_EXT: &[&str] = &[".rar", ".7z", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
+const PACKED_EXT: &[&str] = &[".rar", ".7z", ".zipx", ".iso", ".img", ".cab", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".tbz2", ".txz",
                               ".zst", ".tzst", ".cpio", ".xar"];
 // YARA only runs on types that can carry code; skipping photos/videos makes the first scan several times faster
 const YARA_EXTRA: &[&str] = &[".doc", ".xls", ".ppt", ".rtf", ".pdf", ".htm", ".html", ".svg", ".wsf", ".chm", ".one",
@@ -712,6 +712,8 @@ fn scan_bytes(data: &[u8], ext: &str, shown: &str, sigs: &Sigs, scanner: &mut Sc
         return found;
     }
     match sfx(data) {
+        // zip self-extractors keep offsets counted from the start of the .exe: open the whole file, the zip reader finds the archive
+        Some((_, ".zip")) if ext == ".exe" => scan_zip(Cursor::new(data), shown, ".zip", sigs, scanner, depth),
         Some((at, kind)) if ext == ".exe" => scan_bytes(&data[at..], kind, shown, sigs, scanner, depth),
         _ => vec![],
     }
@@ -811,8 +813,8 @@ pub fn run(cmd: &mut std::process::Command, secs: u64) -> Option<std::process::O
     }
 }
 
-/// rar/7z/iso/cab/tar: lists sizes first (zip-bomb guard), unpacks into a temp folder inside our data folder
-/// (full scans skip it), scans the members like normal files and deletes the folder.
+/// rar/7z/iso/cab/tar/zipx: lists sizes first (zip-bomb guard), then reads the members in memory
+/// and checks them like archive members.
 fn scan_packed(path: &Path, shown: &str, sigs: &Sigs, scanner: &mut Scanners, depth: u32) -> Vec<Finding> {
     // a UDF-only disk image: bsdtar can't read it, so our own reader lists its files
     let mut head = vec![];
@@ -840,27 +842,32 @@ fn scan_packed(path: &Path, shown: &str, sigs: &Sigs, scanner: &mut Scanners, de
     if !listing.status.success() || sizes.is_empty() || !take(sizes.iter().sum()) {
         return vec![];
     }
-    let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let tmp = data_dir().join(format!("unpack-{}-{nanos}", std::process::id()));
     let mut found = vec![];
-    let unpacked = std::fs::create_dir_all(&tmp).ok().and_then(|_| run(std::process::Command::new(&tar).arg("-xf").arg(path).arg("-C").arg(&tmp), 120));
-    if let Some(out) = unpacked {
-        encrypted(&out);
-        // members get the archive-member checks, so ClamAV's RAR/7z Container rules apply to them
-        let container = ext_of(&path.to_string_lossy());
-        for member in walkdir::WalkDir::new(&tmp).into_iter().flatten().filter(|e| e.file_type().is_file()) {
-            let m = member.path();
-            if member.metadata().map_or(true, |md| md.len() > MAX_BYTES) {
-                continue;
-            }
-            let Ok(data) = std::fs::read(m) else { continue };
-            let rel = m.strip_prefix(&tmp).unwrap_or(m).to_string_lossy().replace('\\', "/");
-            let (mext, ms) = (ext_of(&rel), format!("{shown} > {rel}"));
-            found.extend(member_findings(&data, &mext, &container, &ms, sigs, scanner));
-            found.extend(scan_bytes(&data, &mext, &ms, sigs, scanner, depth + 1));
-        }
+    // rewritten as one tar stream on stdout and read in memory: members unpacked to disk were deleted by
+    // Windows Defender (or another antivirus) before we could read them, so the archive looked clean
+    let Some(out) = run(std::process::Command::new(&tar).arg("-cf").arg("-").arg(format!("@{}", path.display())), 120) else { return found };
+    encrypted(&out);
+    if !out.status.success() {
+        // the rewrite only says "(null)" about encrypted members; extracting to stdout (in memory) says why
+        if let Some(why) = run(std::process::Command::new(&tar).arg("-xOf").arg(path), 120) { encrypted(&why) }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    // members get the archive-member checks, so ClamAV's RAR/7z Container rules apply to them
+    let container = ext_of(&path.to_string_lossy());
+    let mut stream = tar::Archive::new(Cursor::new(out.stdout));
+    let Ok(entries) = stream.entries() else { return found };
+    for mut e in entries.flatten() {
+        if !e.header().entry_type().is_file() || e.size() > MAX_BYTES {
+            continue;
+        }
+        let rel = e.path().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let mut data = Vec::with_capacity(e.size() as usize);
+        if e.read_to_end(&mut data).is_err() {
+            continue;
+        }
+        let (mext, ms) = (ext_of(&rel), format!("{shown} > {rel}"));
+        found.extend(member_findings(&data, &mext, &container, &ms, sigs, scanner));
+        found.extend(scan_bytes(&data, &mext, &ms, sigs, scanner, depth + 1));
+    }
     found
 }
 
