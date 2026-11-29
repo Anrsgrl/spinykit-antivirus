@@ -176,6 +176,12 @@ impl App {
                 .map(|_| json!({"ok": true}))),
             "quarantine_list" => json!(store::list_quarantine(&Self::qdir())),
             "restore" => result(store::restore(&arg(0), &Self::qdir(), &data_dir().join("ignore.json")).map(|p| json!({"ok": true, "path": p}))),
+            "reveal" => {
+                use std::os::windows::process::CommandExt;
+                // explorer wants the quotes around the path only, so pass the argument raw
+                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", arg(0))).spawn();
+                Value::Null
+            }
             "forget" => {
                 store::forget(&arg(0), &Self::qdir());
                 json!({"ok": true})

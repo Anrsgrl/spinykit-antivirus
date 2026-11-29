@@ -86,8 +86,8 @@
   .radar > div { position: absolute; border-radius: 50%; transition: border-color .6s, background .6s; }
   .r1 { inset: 0; border: 1px solid color-mix(in oklab, var(--state) 30%, transparent); background: radial-gradient(circle, color-mix(in oklab, var(--state) 12%, transparent), transparent 68%); }
   .r2 { inset: 18%; border: 1px solid color-mix(in oklab, var(--state) 16%, transparent); }
-  .sweep { inset: 0; background: conic-gradient(from 0deg, transparent 0deg 300deg, color-mix(in oklab, var(--state) 28%, transparent) 360deg); animation: sweep 5s linear infinite; }
-  body.scanning .sweep { animation-duration: 1.4s; }
+  .sweep { inset: 0; background: conic-gradient(from 0deg, transparent 0deg 300deg, color-mix(in oklab, var(--state) 28%, transparent) 360deg); opacity: 0; transition: opacity .4s; }
+  body.scanning .sweep { opacity: 1; animation: sweep 1.4s linear infinite; }
   @keyframes sweep { to { transform: rotate(360deg); } }
   .puff { position: absolute; inset: 12%; width: 76%; animation: float 6s ease-in-out infinite; }
   body.scanning .puff { animation-duration: 2.2s; }
@@ -152,6 +152,7 @@
   .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-right: 8px; cursor: pointer; }
   .check { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
   .qitem.nitem { grid-template-columns: 18px 38px minmax(0, 1fr); }
+  .qitem.qsel { grid-template-columns: 18px 40px minmax(0, 1fr) auto; }
   .nitem .qicon { width: 38px; height: 38px; color: var(--c); background: color-mix(in oklab, var(--c) 8%, transparent); border-color: color-mix(in oklab, var(--c) 18%, transparent); }
   .nitem:hover { border-color: color-mix(in oklab, var(--c) 30%, transparent); }
   .nitem .meta .r { color: var(--c); }
@@ -184,6 +185,13 @@
   .toast .row { display: flex; gap: 8px; margin-top: 10px; }
   .toast .btn { height: 32px; padding: 0 12px; font-size: 13px; border-radius: 9px; }
   @keyframes toastIn { from { opacity: 0; transform: translateY(16px) scale(.96); } }
+  /* scheduled-scan summary: top center, drops in from above, stays until dismissed */
+  .summary { position: fixed; top: 18px; left: calc(50% + 114px); transform: translateX(-50%); display: flex; flex-direction: column; gap: 10px; z-index: 11; width: 400px; }
+  .summary .toast { --c: var(--mint); border: 1px solid color-mix(in oklab, var(--c) 45%, transparent); animation: dropIn .5s var(--spring); }
+  .summary .toast.bad { --c: var(--red); } .summary .toast.warn { --c: var(--primary); }
+  .summary .toast b em { color: var(--c); }
+  .summary .toast.out { transform: translateY(-20px); }
+  @keyframes dropIn { from { opacity: 0; transform: translateY(-24px) scale(.97); } }
 
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
@@ -243,6 +251,12 @@
 <section class="view page hidden" id="qView">
   <div><p class="eyebrow" style="color:var(--primary)">Quarantine</p><h1>Locked away, <em>not deleted</em></h1>
   <p class="sub">Quarantined files are scrambled so they can't run. Restore one if it was a false alarm (it won't be flagged again), or delete it for good.</p></div>
+  <div class="nbar">
+    <label><input type="checkbox" class="check" id="qAll">Select all</label>
+    <button class="btn ghost" id="qRsel">Restore selected</button>
+    <button class="btn danger" id="qDsel">Delete selected</button>
+    <button class="btn ghost" id="qDall">Delete all</button>
+  </div>
   <div class="qlist" id="qlist"></div>
 </section>
 
@@ -281,8 +295,10 @@
 </main>
 
 <div class="toasts" id="toasts"></div>
+<div class="summary" id="summary"></div>
 <template id="qtpl">
-  <div class="qitem">
+  <div class="qitem qsel">
+    <input type="checkbox" class="check">
     <div class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
     <div><b></b><div class="meta"><span class="r"></span> · <span class="p"></span></div></div>
     <div class="row"><button class="res">Restore</button><button class="del">Delete</button></div>
@@ -351,6 +367,7 @@
     t.children[1].textContent = msg;
     t.title = msg;
     const close = () => { t.classList.add('out'); setTimeout(() => t.remove(), 300); };
+    t._close = close;
     for (const [label, cls, fn] of [...actions, ['Dismiss', 'ghost', () => {}]]) {
       const b = document.createElement('button');
       b.className = 'btn ' + cls;
@@ -358,6 +375,13 @@
       b.onclick = async () => { await fn(); close(); };
       t.children[2].append(b);
     }
+    if (kind.startsWith('summary')) { // scheduled-scan result: stays until dismissed, newest replaces the last
+      for (const x of $('summary').children) x._close();
+      return $('summary').append(t);
+    }
+    // at most two at once: the newest pushes out the oldest
+    const open = [...$('toasts').children].filter(x => !x.classList.contains('out'));
+    while (open.length >= 2) open.shift()._close();
     $('toasts').append(t);
     setTimeout(close, 15000);
   }
@@ -437,6 +461,12 @@
       if (threats) setState('threat', `${plural(threats, 'threat')} <em>found</em>`);
       else if (susp) setState('warn', `${susp} suspicious <em>file${susp === 1 ? '' : 's'}</em>`);
       else setState('clean');
+      if (autoRun) {
+        const what = autoRun === 'quick' ? 'Daily quick scan' : 'Weekly full scan';
+        toast(threats ? `${what}: <em>${plural(threats, 'threat')}</em>` : susp ? `${what}: ${susp} suspicious` : `${what}: all clear`,
+          `${plural(n, 'file')} checked at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}`,
+          [...(threats ? [['Quarantine all', 'danger', quarantineAll]] : []), ['View notifications', 'ghost', () => show('nView')]], 'summary ' + (threats ? 'bad' : susp ? 'warn' : 'ok'));
+      }
     },
     updated(info, error) {
       $('upd').classList.remove('busy');
@@ -453,6 +483,7 @@
       toast(title, `${name} · ${file}`, [
         ['Quarantine', 'danger', () => act(path, name, 'q')],
         ['Ignore', 'ghost', () => act(path, name, 'i')],
+        ['Show in Explorer', 'ghost', () => api().reveal(file)],
       ]);
     },
   };
@@ -465,7 +496,9 @@
     api().update();
   }
 
-  async function start(call, label) {
+  let autoRun = false; // 'quick' / 'full' while a scheduled scan runs
+  async function start(call, label, auto = false) {
+    autoRun = auto && label;
     threats = susp = 0;
     found = [];
     const prev = [document.body.className, $('head').innerHTML, $('sub').textContent];
@@ -481,7 +514,9 @@
   }
 
   async function quarantineAll() {
-    for (const f of found.filter(f => f.kind === 'threat' && !f.done)) await act(f.path, f.name, 'q');
+    const list = found.filter(f => f.kind === 'threat' && !f.done);
+    if (!list.length || !confirm(`Quarantine ${plural(list.length, 'file')}?`)) return;
+    for (const f of list) await act(f.path, f.name, 'q');
   }
 
   // views
@@ -499,6 +534,8 @@
     const list = $('qlist');
     list.innerHTML = '';
     $('qCount').textContent = items.length;
+    $('qAll').checked = false;
+    for (const id of ['qRsel', 'qDsel', 'qDall']) $(id).disabled = !items.length;
     if (!items.length) {
       list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>Nothing in quarantine. Puff is bored.</p></div>';
       return;
@@ -509,6 +546,7 @@
       el.querySelector('.r').textContent = it.reason;
       el.querySelector('.p').textContent = `${it.path} · ${new Date(it.time * 1000).toLocaleString()}`;
       el.title = it.path;
+      el.querySelector('input').dataset.id = it.id;
       const gone = async (res, msg) => {
         if (!res.ok) return toast('Could not do that', res.error, [], 'info');
         el.classList.add('out');
@@ -522,6 +560,23 @@
       list.append(el);
     }
   }
+
+  // Restore or delete several quarantined files; one toast for the batch.
+  async function qBulk(ids, how) {
+    if (!ids.length) return;
+    if (how === 'del' && !confirm(`Delete ${plural(ids.length, 'file')} for good? This can't be undone.`)) return;
+    const errors = [];
+    for (const id of ids) {
+      const res = how === 'del' ? await api().forget(id) : await api().restore(id);
+      if (!res.ok) errors.push(res.error);
+    }
+    renderQuarantine(await api().quarantine_list());
+    const done = ids.length - errors.length;
+    if (done) toast(`${plural(done, 'file')} ${how === 'del' ? 'deleted for good' : 'restored'}`, '', [], 'info');
+    if (errors.length) toast(`Could not handle ${plural(errors.length, 'file')}`, errors.join(' · '), [], 'info');
+  }
+  const qPicked = () => [...$('qlist').querySelectorAll('input:checked')].map(c => c.dataset.id);
+  const qEvery = () => [...$('qlist').querySelectorAll('input')].map(c => c.dataset.id);
 
   // Notifications: stored by the engine (notifications.json), newest first here
   let notes = [];
@@ -595,9 +650,13 @@
     $('upd').onclick = update;
     $('nAll').onchange = e => { for (const c of $('nlist').querySelectorAll('input')) c.checked = e.target.checked; };
     $('nQsel').onclick = () => noteAct(picked(), 'q');
-    $('nQall').onclick = () => noteAct(notes, 'q');
+    $('nQall').onclick = () => notes.length && confirm(`Quarantine every file in ${plural(notes.length, 'notification')}?`) && noteAct(notes, 'q');
     $('nIsel').onclick = () => noteAct(picked(), 'i');
-    $('nClear').onclick = async () => { await api().notes_remove(null); loadNotes(); };
+    $('nClear').onclick = async () => { if (!confirm(`Clear ${plural(notes.length, 'notification')}?`)) return; await api().notes_remove(null); loadNotes(); };
+    $('qAll').onchange = e => { for (const c of $('qlist').querySelectorAll('input')) c.checked = e.target.checked; };
+    $('qRsel').onclick = () => qBulk(qPicked(), 'res');
+    $('qDsel').onclick = () => qBulk(qPicked(), 'del');
+    $('qDall').onclick = () => qBulk(qEvery(), 'del');
     ui.notes = loadNotes;
     loadNotes();
     $('abuseKey').onchange = e => { api().set_abuse_key(e.target.value); e.target.value = ''; e.target.placeholder = 'saved (type to replace)'; };
@@ -606,7 +665,7 @@
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
     if (info.stale) update();                 // signatures older than a day, or never downloaded
     // scheduled scans: their findings and a summary (with a sound) also land in Notifications
-    const auto = what => start(() => what === 'quick' ? api().quick_scan('auto') : api().full_scan('auto'), what);
+    const auto = what => start(() => what === 'quick' ? api().quick_scan('auto') : api().full_scan('auto'), what, true);
     if (info.due) auto('quick');            // daily quick scan
     else if (info.weekly_due) auto('full'); // weekly full scan
     // the app often stays open for days (started with Windows): look again every 10 minutes
