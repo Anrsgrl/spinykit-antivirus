@@ -35,6 +35,8 @@ use store::{data_dir, now, read_json, write_json};
 enum UserEvent {
     Js(String),
     Attention, // flash the taskbar button; never restores or focuses the window
+    Show,      // tray icon click or "Open"
+    Quit,      // tray menu "Quit"
 }
 
 const SHIM: &str = r#"
@@ -271,6 +273,10 @@ impl App {
             dir if std::path::Path::new(dir).is_dir() => Box::new(engine::walk(vec![dir.into()])),
             dir => return self.js("done", &[json!(0), json!(format!("Folder not found: {dir}"))]),
         };
+        // Stop pressed while signatures loaded or programs were listed: end now, not after the walk starts
+        if self.stop.load(Relaxed) {
+            return self.js("done", &[json!(0), json!("stopped")]);
+        }
         let cache = Cache::open(&data_dir().join("cache.redb"));
         let ignored = store::load_ignore(&data_dir().join("ignore.json"));
         let mut flagged = HashSet::new();
@@ -780,6 +786,33 @@ fn main() -> wry::Result<()> {
         .with_url("http://spiny.localhost/ui.html")
         .build(&window)?;
 
+    // the X button only hides the window: protection keeps running in the tray until "Quit"
+    let menu = tray_icon::menu::Menu::new();
+    let open = tray_icon::menu::MenuItem::new("Open Spinykit", true, None);
+    let quit = tray_icon::menu::MenuItem::new("Quit", true, None);
+    let _ = menu.append_items(&[&open, &quit]);
+    let png = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../../assets/icon.png")[..])).read_info().map(|mut r| {
+        let mut buf = vec![0; r.output_buffer_size().unwrap_or(0)];
+        let info = r.next_frame(&mut buf).ok();
+        (buf, info)
+    });
+    let icon = png.ok().and_then(|(buf, info)| info.and_then(|i| tray_icon::Icon::from_rgba(buf[..i.buffer_size()].to_vec(), i.width, i.height).ok()));
+    let _tray = tray_icon::TrayIconBuilder::new().with_tooltip("Spinykit Antivirus").with_menu(Box::new(menu))
+        .with_menu_on_left_click(false).with_icon(icon.unwrap_or_else(|| tray_icon::Icon::from_rgba(vec![0; 4], 1, 1).unwrap()))
+        .build().ok();
+    let p = app.proxy.lock().unwrap().clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |e| {
+        if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = e {
+            let _ = p.send_event(UserEvent::Show);
+        }
+    }));
+    let p = app.proxy.lock().unwrap().clone();
+    let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: tray_icon::menu::MenuEvent| {
+        if e.id == open_id { let _ = p.send_event(UserEvent::Show); }
+        if e.id == quit_id { let _ = p.send_event(UserEvent::Quit); }
+    })));
+
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -789,10 +822,23 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::Attention) => {
                 // never pop over what the user is doing (a film, a game): only flash the taskbar button
                 if !window.is_focused() {
+                    if !window.is_visible() {
+                        // closed to the tray: put it back on the taskbar (minimized, unfocused) so the flash is seen
+                        use tao::platform::windows::WindowExtWindows;
+                        sys::show_minimized_quietly(window.hwnd());
+                        synced = false;
+                    }
                     window.request_user_attention(Some(tao::window::UserAttentionType::Informational));
                 }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => window.set_visible(false),
+            Event::UserEvent(UserEvent::Show) => {
+                synced = true;
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+            }
+            Event::UserEvent(UserEvent::Quit) => *flow = ControlFlow::Exit,
             Event::WindowEvent { event: WindowEvent::Focused(true), .. } if !synced => {
                 synced = true;
                 window.set_visible(true); // already on screen and active: only tao's record changes

@@ -101,7 +101,7 @@
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
   .stop { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-fg); padding: 3px 9px; border-radius: 7px; border: 1px solid var(--border); }
   .stop:hover { color: var(--red); border-color: rgb(224 127 116 / .5); }
-  .now { font: 11.5px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 6px; }
+  .now { font: 11.5px/1.6 var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 6px; }
 
   /* stats */
   .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
@@ -476,6 +476,7 @@
     },
     updated(info, error) {
       $('upd').classList.remove('busy');
+      for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
       showInfo(info);
       if (error) log('bad', '[fail]', `Update failed: ${error}`);
       else log('ok', '[ ok ]', `Signatures updated · ${(info.hashes + (info.clam || 0)).toLocaleString()} signatures · ${(info.rules + (info.deep || 0)).toLocaleString()} rules (${info.release})`);
@@ -497,6 +498,7 @@
   function update() {
     if ($('upd').classList.contains('busy')) return;
     $('upd').classList.add('busy');
+    for (const id of ['quick', 'full', 'custom']) $(id).disabled = true; // a scan waits for the update anyway
     $('updTag').textContent = 'updating';
     log('m', '$', 'spinyscan update');
     api().update();
@@ -516,6 +518,7 @@
     $('threatCard').classList.remove('bad');
     $('suspCard').classList.remove('warn');
     $('now').textContent = '';
+    $('stop').disabled = false;
     if (!await call()) { setState(...prev); log('m', '$', 'cancelled'); }  // folder dialog cancelled
   }
 
@@ -662,7 +665,7 @@
     $('quick').onclick = () => start(() => api().quick_scan(), 'quick');
     $('full').onclick = () => start(() => api().full_scan(), 'full');
     $('custom').onclick = () => start(() => api().choose_and_scan(), 'folder');
-    $('stop').onclick = () => api().stop();
+    $('stop').onclick = () => { $('stop').disabled = true; $('now').textContent = 'Stopping…'; api().stop(); };
     $('qall').onclick = quarantineAll;
     $('upd').onclick = update;
     $('nAll').onchange = e => { for (const c of $('nlist').querySelectorAll('input')) c.checked = e.target.checked; };
@@ -683,7 +686,8 @@
     if (info.stale) update();                 // signatures older than a day, or never downloaded
     // scheduled scans: their findings and a summary (with a sound) also land in Notifications
     const auto = what => start(() => what === 'quick' ? api().quick_scan('auto') : api().full_scan('auto'), what, true);
-    if (info.due) auto('quick');            // daily quick scan
+    if (info.stale) {}                      // updating first: the 10-minute check below starts the scan after
+    else if (info.due) auto('quick');       // daily quick scan
     else if (info.weekly_due) auto('full'); // weekly full scan
     // the app often stays open for days (started with Windows): look again every 10 minutes
     setInterval(async () => {
