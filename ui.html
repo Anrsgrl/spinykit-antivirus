@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <title>Spinykit Antivirus</title>
 <style>
-  /* Same tokens, fonts and motion as spinykit.com (packages/theme/theme.css + globals.css). Fonts are bundled: the app works offline. */
+  /* Same tokens and fonts as spinykit.com (packages/theme/theme.css). Fonts are bundled: the app works offline. */
   @font-face { font-family: "Space Grotesk"; font-weight: 300 700; src: url(assets/space-grotesk.woff2) format("woff2"); }
   @font-face { font-family: "Figtree"; font-weight: 300 900; src: url(assets/figtree.woff2) format("woff2"); }
   @font-face { font-family: "JetBrains Mono"; font-weight: 100 800; src: url(assets/jetbrains-mono.woff2) format("woff2"); }
   :root {
     color-scheme: dark;
-    --background: #0c0e11; --foreground: #e9ece8; --card: #13171b; --muted: #1b2026; --muted-fg: #8d978f;
-    --primary: #e8b268; --primary-fg: #1a1206; --accent: #2a2114; --border: #252b31; --mint: #8ccaae; --red: #e07f74;
+    --background: #0c0e11; --side: #101317; --foreground: #e9ece8; --card: #13171b; --card2: #171c21; --muted: #1b2026; --muted-fg: #8d978f;
+    --primary: #e8b268; --primary-fg: #1a1206; --accent: #2a2114; --border: #232a30; --mint: #8ccaae; --red: #e07f74;
     --state: var(--primary);
     --spring: cubic-bezier(.2, .9, .3, 1.3);
     --display: "Space Grotesk", "Segoe UI", sans-serif; --body: "Figtree", "Segoe UI", sans-serif; --mono: "JetBrains Mono", Consolas, monospace;
@@ -21,185 +21,162 @@
   body.warn { --state: var(--primary); }
   * { box-sizing: border-box; margin: 0; }
   html, body { height: 100%; }
-  body {
-    background: var(--background); color: var(--foreground); font: 15px/1.55 var(--body);
-    overflow: hidden; user-select: none; display: flex; flex-direction: column;
-    /* faint grid, like a radar/terminal screen */
-    background-image: linear-gradient(to right, rgb(255 255 255 / .035) 1px, transparent 1px), linear-gradient(to bottom, rgb(255 255 255 / .035) 1px, transparent 1px);
-    background-size: 40px 40px;
-  }
+  body { background: var(--background); color: var(--foreground); font: 14.5px/1.5 var(--body); overflow: hidden; user-select: none; display: flex; }
   button { font: inherit; border: 0; cursor: pointer; color: inherit; background: none; }
+  svg.i { width: 18px; height: 18px; flex: none; }
+  ::-webkit-scrollbar { width: 8px; } ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
 
-  /* floating header, as on the site */
-  header { padding: 12px 16px 0; }
-  .bar {
-    display: flex; align-items: center; gap: 20px; height: 60px; padding: 0 10px 0 18px; border-radius: 16px;
-    border: 1px solid var(--border); background: rgb(19 23 27 / .8); backdrop-filter: blur(12px);
-    box-shadow: 0 8px 30px rgb(0 0 0 / .35);
-  }
-  .logo { display: flex; align-items: center; gap: 8px; font: 700 22px var(--display); letter-spacing: -.02em; }
-  .logo img { width: 36px; height: 36px; }
+  /* sidebar */
+  aside { width: 228px; flex: none; display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--border); padding: 18px 12px 14px; }
+  .logo { display: flex; align-items: center; gap: 10px; padding: 0 8px 22px; font: 700 20px var(--display); letter-spacing: -.02em; }
+  .logo img { width: 34px; height: 34px; }
   .logo span { color: var(--primary); }
-  nav { display: flex; gap: 2px; font-size: 13.5px; font-weight: 500; }
-  nav a {
-    display: flex; align-items: center; gap: 6px; padding: 8px 11px; border-radius: 9px; color: var(--muted-fg); cursor: pointer;
-    transition: background .25s, color .25s;
-  }
+  .logo small { display: block; font: 500 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted-fg); margin-top: -2px; }
+  nav { display: flex; flex-direction: column; gap: 2px; }
+  nav a { display: flex; align-items: center; gap: 11px; padding: 9px 10px; border-radius: 10px; color: var(--muted-fg); font-weight: 600; cursor: pointer; transition: background .2s, color .2s; }
   nav a:hover { background: var(--muted); color: var(--foreground); }
   nav a.on { background: var(--accent); color: var(--primary); }
-  nav a.soon { cursor: default; }
-  nav small { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--muted-fg); }
-  nav a.busy small { animation: breathe 1s ease-in-out infinite; }
-  .local { margin-left: auto; display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--muted-fg); padding-right: 10px; }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 6px var(--mint); animation: breathe 2.4s ease-in-out infinite; }
-  .local.off .dot { background: var(--muted-fg); box-shadow: none; animation: none; }
+  nav small { margin-left: auto; font: 600 10.5px var(--mono); min-width: 22px; text-align: center; padding: 1px 6px; border-radius: 99px; background: var(--muted); color: var(--muted-fg); }
+  nav small.new { background: var(--primary); color: var(--primary-fg); }
+  .foot { margin-top: auto; display: grid; gap: 8px; }
+  .chip { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); font-size: 13px; }
+  .chip b { display: block; font-weight: 600; } #rtText::first-letter { text-transform: uppercase; } .chip span { display: block; font: 11px var(--mono); color: var(--muted-fg); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--mint); box-shadow: 0 0 8px var(--mint); animation: breathe 2.4s ease-in-out infinite; }
+  .chip.off .dot { background: var(--red); box-shadow: none; animation: none; }
   @keyframes breathe { 50% { opacity: .45; } }
+  #upd { cursor: pointer; text-align: left; transition: border-color .2s; }
+  #upd:hover { border-color: rgb(232 178 104 / .4); }
+  #upd svg { color: var(--muted-fg); margin-left: auto; transition: color .2s; }
+  #upd:hover svg { color: var(--primary); }
+  #upd.busy svg { animation: spin 1s linear infinite; color: var(--primary); }
+  @keyframes spin { to { transform: rotate(360deg); } }
 
   /* views */
-  .view { flex: 1; min-height: 0; transition: opacity .3s, transform .45s var(--spring); }
-  .view.hidden { display: none !important; }  /* beats the #id display rules below */
-  .view.enter { opacity: 0; transform: translateY(10px); }
-
-  /* hero */
-  #scanView { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px; align-items: center; padding: 14px 48px 22px; }
-  .eyebrow { font: 12px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--state); transition: color .6s; }
-  h1 { font: 700 42px/1.08 var(--display); letter-spacing: -.03em; margin-top: 10px; }
+  main { flex: 1; min-width: 0; display: flex; }
+  .view { flex: 1; min-width: 0; padding: 26px 32px 24px; display: flex; flex-direction: column; gap: 16px; transition: opacity .25s, transform .4s var(--spring); }
+  .view.hidden { display: none !important; }
+  .view.enter { opacity: 0; transform: translateY(8px); }
+  .eyebrow { font: 600 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--state); transition: color .6s; }
+  h1 { font: 700 30px/1.15 var(--display); letter-spacing: -.025em; margin-top: 6px; }
   h1 em { font-style: normal; color: var(--state); transition: color .6s; }
-  .sub { color: var(--muted-fg); font-size: 15.5px; max-width: 480px; margin-top: 12px; }
-  .swap { transition: opacity .25s, transform .35s var(--spring); }
-  .swap.out { opacity: 0; transform: translateY(6px); }
+  .sub { color: var(--muted-fg); max-width: 560px; margin-top: 6px; }
+  .page h1 em { color: var(--primary); }
+  .swap { transition: opacity .2s, transform .3s var(--spring); }
+  .swap.out { opacity: 0; transform: translateY(5px); }
 
-  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
-  .btn { height: 44px; padding: 0 14px; border-radius: 12px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 8px; transition: transform .35s var(--spring), box-shadow .3s, background .25s, border-color .25s, opacity .25s; }
-  .btn:hover:not(:disabled) { transform: translateY(-2px); }
-  .btn:active:not(:disabled) { transform: translateY(0) scale(.98); transition-duration: .1s; }
+  /* buttons */
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .btn { height: 40px; padding: 0 15px; border-radius: 11px; font-weight: 600; font-size: 13.5px; display: inline-flex; align-items: center; gap: 8px; transition: transform .3s var(--spring), box-shadow .3s, background .2s, border-color .2s, opacity .2s; }
+  .btn:hover:not(:disabled) { transform: translateY(-1px); }
+  .btn:active:not(:disabled) { transform: scale(.98); transition-duration: .1s; }
   .btn:disabled { opacity: .4; cursor: default; }
-  .primary { background: var(--primary); color: var(--primary-fg); box-shadow: 0 10px 28px -12px rgb(232 178 104 / .7); }
-  .primary:hover:not(:disabled) { box-shadow: 0 16px 34px -12px rgb(232 178 104 / .8); }
-  .ghost { background: var(--card); color: var(--foreground); border: 1px solid var(--border); }
+  .primary { background: var(--primary); color: var(--primary-fg); box-shadow: 0 8px 22px -12px rgb(232 178 104 / .8); }
+  .ghost { background: var(--card2); color: var(--foreground); border: 1px solid var(--border); }
   .ghost:hover:not(:disabled) { border-color: rgb(232 178 104 / .4); }
-  .danger { background: var(--red); color: #1d0b09; box-shadow: 0 10px 28px -12px rgb(224 127 116 / .7); }
-  .btn svg { width: 17px; height: 17px; }
+  .danger { background: var(--red); color: #1d0b09; }
+  .btn svg { width: 16px; height: 16px; }
   #qall { display: none; }
-  body.threat:not(.scanning) #qall { display: inline-flex; animation: pop .45s var(--spring); }
+  body.threat:not(.scanning) #qall { display: inline-flex; animation: pop .4s var(--spring); }
   @keyframes pop { from { opacity: 0; transform: scale(.9); } }
 
-  /* toggles */
-  .toggles { display: flex; flex-wrap: wrap; gap: 10px 20px; margin-top: 18px; }
-  .toggle { display: flex; align-items: center; gap: 9px; cursor: pointer; font-weight: 600; font-size: 13.5px; }
-  .toggle input { display: none; }
-  .switch { width: 34px; height: 20px; border-radius: 99px; background: var(--muted); border: 1px solid var(--border); position: relative; transition: background .3s, border-color .3s; flex: none; }
-  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted-fg); transition: transform .35s var(--spring), background .3s; }
-  .toggle input:checked + .switch { background: var(--accent); border-color: rgb(232 178 104 / .5); }
-  .toggle input:checked + .switch::after { transform: translateX(14px); background: var(--primary); }
-  .hint { font-size: 12px; color: var(--muted-fg); margin-top: 6px; }
+  /* status panel */
+  .panel { position: relative; display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 28px; align-items: center; padding: 22px 26px; border-radius: 18px;
+    background: linear-gradient(135deg, color-mix(in oklab, var(--state) 7%, var(--card)), var(--card) 55%); border: 1px solid color-mix(in oklab, var(--state) 22%, var(--border)); transition: border-color .6s, background .6s; overflow: hidden; }
+  .radar { position: relative; width: 168px; aspect-ratio: 1; }
+  .radar > div { position: absolute; border-radius: 50%; transition: border-color .6s, background .6s; }
+  .r1 { inset: 0; border: 1px solid color-mix(in oklab, var(--state) 30%, transparent); background: radial-gradient(circle, color-mix(in oklab, var(--state) 12%, transparent), transparent 68%); }
+  .r2 { inset: 18%; border: 1px solid color-mix(in oklab, var(--state) 16%, transparent); }
+  .sweep { inset: 0; background: conic-gradient(from 0deg, transparent 0deg 300deg, color-mix(in oklab, var(--state) 28%, transparent) 360deg); animation: sweep 5s linear infinite; }
+  body.scanning .sweep { animation-duration: 1.4s; }
+  @keyframes sweep { to { transform: rotate(360deg); } }
+  .puff { position: absolute; inset: 12%; width: 76%; animation: float 6s ease-in-out infinite; }
+  body.scanning .puff { animation-duration: 2.2s; }
+  @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
 
-  .progress { margin-top: 14px; height: 0; opacity: 0; overflow: hidden; transition: height .4s var(--spring), opacity .3s; }
-  body.scanning .progress { height: 36px; opacity: 1; }
+  .progress { height: 0; opacity: 0; overflow: hidden; transition: height .35s var(--spring), opacity .25s; }
+  body.scanning .progress { height: 40px; opacity: 1; margin-top: 14px; }
   .prow { display: flex; align-items: center; gap: 12px; }
   .track { flex: 1; height: 4px; border-radius: 99px; background: var(--muted); overflow: hidden; }
   .track i { display: block; width: 30%; height: 100%; border-radius: 99px; background: linear-gradient(90deg, transparent, var(--primary), transparent); animation: slide 1.4s cubic-bezier(.45, 0, .55, 1) infinite; }
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
-  .stop { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-fg); padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); transition: color .2s, border-color .2s; }
+  .stop { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-fg); padding: 3px 9px; border-radius: 7px; border: 1px solid var(--border); }
   .stop:hover { color: var(--red); border-color: rgb(224 127 116 / .5); }
   .now { font: 11.5px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 6px; }
 
-  /* stat cards: same as the site's tool cards (lift + soft colored border on hover) */
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 22px; }
-  .stat {
-    padding: 12px 15px 11px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
-    transition: transform .45s var(--spring), border-color .3s, box-shadow .3s;
-  }
-  .stat:hover { transform: translateY(-4px); border-color: color-mix(in oklab, var(--c, var(--primary)) 40%, transparent); box-shadow: 0 18px 36px -20px color-mix(in oklab, var(--c, var(--primary)) 30%, transparent); }
-  .stat span { font: 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted-fg); }
-  .stat b { display: block; font: 700 22px var(--display); margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .stat small { display: block; font: 10.5px var(--mono); color: var(--muted-fg); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* stats */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .stat { padding: 13px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--border); --c: var(--mint); }
+  .stat span { display: flex; align-items: center; gap: 7px; font: 600 10.5px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted-fg); }
+  .stat span::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+  .stat b { display: block; font: 700 24px var(--display); margin-top: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .stat small { display: block; font: 11px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat.sig { --c: var(--primary); }
   .stat.bad { --c: var(--red); } .stat.bad b { color: var(--red); }
   .stat.warn { --c: var(--primary); } .stat.warn b { color: var(--primary); }
 
-  /* radar with Puff, as on the homepage */
-  .side { display: flex; flex-direction: column; align-items: center; min-height: 0; }
-  .radar { position: relative; width: min(100%, 320px); aspect-ratio: 1; flex: none; }
-  .radar > div { position: absolute; border-radius: 50%; transition: border-color .6s, background .6s; }
-  .r1 { inset: 0; border: 1px solid color-mix(in oklab, var(--state) 22%, transparent); background: radial-gradient(circle, color-mix(in oklab, var(--state) 9%, transparent), transparent 65%); }
-  .r2 { inset: 14%; border: 1px solid color-mix(in oklab, var(--state) 13%, transparent); }
-  .r3 { inset: 30%; border: 1px solid color-mix(in oklab, var(--state) 9%, transparent); }
-  .radar .h, .radar .v { position: absolute; background: color-mix(in oklab, var(--state) 9%, transparent); }
-  .radar .h { left: 0; right: 0; top: 50%; height: 1px; } .radar .v { top: 0; bottom: 0; left: 50%; width: 1px; }
-  .sweep { inset: 0; background: conic-gradient(from 0deg, transparent 0deg, transparent 300deg, color-mix(in oklab, var(--state) 24%, transparent) 360deg); animation: sweep 5s linear infinite; }
-  body.scanning .sweep { animation-duration: 1.6s; }
-  @keyframes sweep { to { transform: rotate(360deg); } }
-  .blip { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px var(--mint); animation: blip 3s ease-in-out infinite; }
-  .blip:nth-of-type(2) { animation-delay: 1s; } .blip:nth-of-type(3) { animation-delay: 2s; }
-  body.threat .blip { background: var(--red); box-shadow: 0 0 10px var(--red); }
-  @keyframes blip { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.15); } }
-  .puff { position: absolute; inset: 8%; width: 84%; animation: float 6s ease-in-out infinite; }
-  body.scanning .puff { animation-duration: 2.4s; }
-  @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
-
-  /* terminal log card: live scan log + detections with actions */
-  .log {
-    position: relative; z-index: 1; margin-top: -24px; width: min(100%, 430px); border-radius: 10px; border: 1px solid var(--border);
-    background: rgb(19 23 27 / .92); backdrop-filter: blur(8px); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .6);
-    padding: 8px 6px 8px 12px; font: 12px/1.7 var(--mono); max-height: 190px; overflow-y: auto;
-  }
-  .log p { position: relative; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 4px; border-radius: 6px; animation: in .4s var(--spring); }
-  .log p.act:hover { background: rgb(255 255 255 / .03); }
+  /* activity log */
+  .card { flex: 1; min-height: 0; display: flex; flex-direction: column; border-radius: 14px; background: var(--card); border: 1px solid var(--border); overflow: hidden; }
+  .card > h2 { display: flex; align-items: center; gap: 8px; padding: 11px 16px; border-bottom: 1px solid var(--border); font: 600 10.5px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted-fg); }
+  .card > h2 i { width: 7px; height: 7px; border-radius: 50%; background: var(--state); }
+  .log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 8px 10px 14px; font: 12.5px/1.8 var(--mono); }
+  .log p { position: relative; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-radius: 6px; animation: in .35s var(--spring); }
+  .log p.act:hover { background: rgb(255 255 255 / .035); }
   .log .ok { color: var(--mint); } .log .warn { color: var(--primary); } .log .bad { color: var(--red); } .log .m { color: var(--muted-fg); }
   .log p.gone { opacity: .45; text-decoration: line-through; }
-  .acts { position: absolute; right: 2px; top: 1px; display: none; gap: 4px; }
+  .acts { position: absolute; right: 4px; top: 2px; display: none; gap: 4px; }
   .log p.act:hover .acts { display: flex; }
-  .acts button, .qitem button {
-    font: 600 10.5px var(--mono); padding: 1px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--card); color: var(--muted-fg);
-    transition: color .2s, border-color .2s, background .2s;
-  }
+  .acts button, .qitem button { font: 600 10.5px var(--mono); padding: 1px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--card2); color: var(--muted-fg); transition: color .2s, border-color .2s; }
   .acts button:hover, .qitem button:hover { color: var(--primary); border-color: rgb(232 178 104 / .5); }
   .acts button.q:hover, .qitem button.del:hover { color: var(--red); border-color: rgb(224 127 116 / .5); }
   .cursor { display: inline-block; width: 7px; height: 13px; background: var(--muted-fg); vertical-align: -2px; animation: blink 1s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
-  @keyframes in { from { opacity: 0; transform: translateY(6px); } }
-  .log::-webkit-scrollbar, .qlist::-webkit-scrollbar { width: 6px; }
-  .log::-webkit-scrollbar-thumb, .qlist::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+  @keyframes in { from { opacity: 0; transform: translateY(5px); } }
 
-  /* quarantine view */
-  #qView { padding: 26px 48px 24px; display: flex; flex-direction: column; }
-  #qView h1 { font-size: 34px; }
-  .qlist { margin-top: 20px; flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
-  .qitem {
-    display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 14px 16px; border-radius: 14px;
-    background: var(--card); border: 1px solid var(--border); animation: in .4s var(--spring); transition: transform .45s var(--spring), border-color .3s, opacity .3s;
-  }
-  .qitem:hover { transform: translateY(-2px); border-color: rgb(224 127 116 / .3); }
+  /* lists: quarantine, notifications */
+  .qlist { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+  .qitem { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 14px; border-radius: 13px;
+    background: var(--card); border: 1px solid var(--border); animation: in .35s var(--spring); transition: border-color .3s, opacity .3s, transform .3s; }
+  .qitem:hover { border-color: rgb(224 127 116 / .3); }
   .qitem.out { opacity: 0; transform: translateX(20px); }
-  .qicon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; color: var(--red); background: rgb(224 127 116 / .08); border: 1px solid rgb(224 127 116 / .18); }
-  .qicon svg { width: 22px; height: 22px; }
+  .qicon { width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; color: var(--red); background: rgb(224 127 116 / .08); border: 1px solid rgb(224 127 116 / .18); }
+  .qicon svg { width: 20px; height: 20px; }
   .qitem b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .qitem .meta { font: 11.5px var(--mono); color: var(--muted-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .qitem .meta .r { color: var(--red); }
   .qitem .row { display: flex; gap: 6px; }
-  .qitem button { font-size: 11.5px; padding: 5px 10px; border-radius: 8px; }
+  .qitem button { font-size: 11.5px; padding: 5px 11px; border-radius: 8px; }
   .empty { margin: auto; text-align: center; color: var(--muted-fg); }
-  .empty img { width: 150px; opacity: .9; animation: float 6s ease-in-out infinite; }
-
-  /* notifications view: background findings and scan summaries */
-  #nView { padding: 26px 48px 24px; display: flex; flex-direction: column; }
-  #nView h1 { font-size: 34px; }
-  nav small.new { color: var(--primary); border-color: rgb(232 178 104 / .5); }
-  .nbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; }
-  .nbar .btn { height: 36px; font-size: 13px; border-radius: 10px; }
-  .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; margin-right: 8px; cursor: pointer; }
-  .check { width: 18px; height: 18px; accent-color: var(--primary); cursor: pointer; }
-  .qitem.nitem { grid-template-columns: 18px 40px minmax(0, 1fr); }
-  .nitem .qicon { width: 40px; height: 40px; color: var(--c); background: color-mix(in oklab, var(--c) 8%, transparent); border-color: color-mix(in oklab, var(--c) 18%, transparent); }
+  .empty img { width: 130px; opacity: .9; animation: float 6s ease-in-out infinite; }
+  .nbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .nbar .btn { height: 34px; font-size: 13px; border-radius: 9px; }
+  .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-right: 8px; cursor: pointer; }
+  .check { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
+  .qitem.nitem { grid-template-columns: 18px 38px minmax(0, 1fr); }
+  .nitem .qicon { width: 38px; height: 38px; color: var(--c); background: color-mix(in oklab, var(--c) 8%, transparent); border-color: color-mix(in oklab, var(--c) 18%, transparent); }
   .nitem:hover { border-color: color-mix(in oklab, var(--c) 30%, transparent); }
   .nitem .meta .r { color: var(--c); }
 
-  /* toast (real-time detections, errors) */
+  /* settings */
+  .settings { overflow-y: auto; display: grid; gap: 14px; align-content: start; padding-right: 4px; }
+  .group { border-radius: 14px; background: var(--card); border: 1px solid var(--border); }
+  .group > h2 { padding: 12px 18px; border-bottom: 1px solid var(--border); font: 600 10.5px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted-fg); }
+  .toggle { display: flex; align-items: center; gap: 16px; padding: 13px 18px; cursor: pointer; transition: background .2s; }
+  .toggle + .toggle, .group .field { border-top: 1px solid var(--border); }
+  .toggle:hover { background: rgb(255 255 255 / .02); }
+  .toggle div { flex: 1; } .toggle b { display: block; font-weight: 600; } .toggle small { display: block; color: var(--muted-fg); font-size: 12.5px; }
+  .toggle input { display: none; }
+  .switch { width: 38px; height: 22px; border-radius: 99px; background: var(--muted); border: 1px solid var(--border); position: relative; transition: background .3s, border-color .3s; flex: none; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted-fg); transition: transform .3s var(--spring), background .3s; }
+  .toggle input:checked + .switch { background: var(--accent); border-color: rgb(232 178 104 / .5); }
+  .toggle input:checked + .switch::after { transform: translateX(16px); background: var(--primary); }
+  .field { display: block; padding: 14px 18px; }
+  .field b { display: block; font-weight: 600; } .field small { display: block; color: var(--muted-fg); font-size: 12.5px; }
+  .field input { margin-top: 10px; width: 100%; max-width: 420px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: 13px var(--mono); outline: none; }
+  .field input:focus { border-color: rgb(232 178 104 / .6); box-shadow: 0 0 0 3px rgb(232 178 104 / .15); }
+
+  /* toasts */
   .toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 10px; z-index: 10; width: 360px; }
-  .toast {
-    padding: 14px 16px; border-radius: 14px; background: #171c21; border: 1px solid rgb(224 127 116 / .35);
-    box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .5s var(--spring); transition: opacity .3s, transform .3s;
-  }
+  .toast { padding: 14px 16px; border-radius: 14px; background: var(--card2); border: 1px solid rgb(224 127 116 / .35); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .45s var(--spring); transition: opacity .3s, transform .3s; }
   .toast.info { border-color: var(--border); }
   .toast.out { opacity: 0; transform: translateX(30px); }
   .toast b { display: block; font-weight: 700; } .toast b em { font-style: normal; color: var(--red); }
@@ -212,80 +189,66 @@
 </style>
 </head>
 <body>
-<header>
-  <div class="bar">
-    <div class="logo"><img src="assets/mark.svg" alt=""><b>Spiny<span>kit</span></b></div>
-    <nav>
-      <a class="on" data-view="scanView">Scan</a>
-      <a data-view="qView">Quarantine <small id="qCount">0</small></a>
-      <a data-view="nView" title="What real-time, USB and scheduled scans found while you were away">Notifications <small id="nCount">0</small></a>
-      <a id="upd" title="Download the latest signatures">Updates <small id="updTag">–</small></a>
-      <a class="soon">Pro <small>soon</small></a>
-    </nav>
-    <div class="local" id="rtBadge" title="While this app is open: new files in Downloads, Desktop, Startup, Temp and AppData are checked as they arrive, new programs as they start, and decoy documents guard against ransomware"><span class="dot"></span><span id="rtText">real-time on</span></div>
+<aside>
+  <div class="logo"><img src="assets/mark.svg" alt=""><div><b>Spiny<span>kit</span></b><small>Antivirus · v0.5</small></div></div>
+  <nav>
+    <a class="on" data-view="scanView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Scan</a>
+    <a data-view="qView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine <small id="qCount">0</small></a>
+    <a data-view="nView" title="What real-time, USB and scheduled scans found while you were away"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Notifications <small id="nCount">0</small></a>
+    <a data-view="sView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</a>
+  </nav>
+  <div class="foot">
+    <div class="chip" id="rtBadge" title="While this app is open: new files in Downloads, Desktop, Startup, Temp and AppData are checked as they arrive, new programs as they start, and decoy documents guard against ransomware">
+      <span class="dot"></span><div><b id="rtText">real-time on</b><span>watching new files</span></div></div>
+    <button class="chip" id="upd" title="Download the latest signatures"><div><b>Signatures</b><span>updated <span id="updTag" style="display:inline">–</span></span></div>
+      <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg></button>
   </div>
-</header>
+</aside>
 
+<main>
 <section class="view" id="scanView">
-  <div>
-    <p class="eyebrow">Antivirus · v0.5</p>
-    <div class="swap" id="text">
-      <h1 id="head"></h1>
-      <p class="sub" id="sub"></p>
-    </div>
-    <div class="btns">
-      <button class="btn primary" id="quick" disabled title="Running programs, Downloads, Desktop and Startup">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Quick scan</button>
-      <button class="btn ghost" id="full" disabled title="Every file on your fixed disks. The first run takes a while; later runs reuse the cache.">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Full scan</button>
-      <button class="btn ghost" id="custom" disabled>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Folder</button>
-      <button class="btn danger" id="qall">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine all</button>
-    </div>
-    <div class="toggles">
-      <label class="toggle" title="Check new files in Downloads, Desktop, Startup, Temp and AppData as they arrive, and guard documents against ransomware"><input type="checkbox" id="realtime"><span class="switch"></span>Real-time</label>
-      <label class="toggle" title="Run a quick scan when the app opens and the last one is over a day old"><input type="checkbox" id="daily"><span class="switch"></span>Daily scan</label>
-      <label class="toggle" title="Run a full scan when the last one is over a week old and no other scan is running"><input type="checkbox" id="weekly"><span class="switch"></span>Weekly full scan</label>
-      <label class="toggle" title="Check USB sticks, SD cards and external disks when they are plugged in"><input type="checkbox" id="usb"><span class="switch"></span>Scan USB drives</label>
-      <label class="toggle" title="Ask CIRCL hashlookup about programs. Only SHA-1 hashes are sent, never files."><input type="checkbox" id="cloud"><span class="switch"></span>Cloud check</label>
-      <label class="toggle" id="autoWrap" title="Open minimized when you sign in, so real-time watching keeps running"><input type="checkbox" id="autostart"><span class="switch"></span>Start with Windows</label>
-    </div>
-    <p class="hint">Cloud check sends only SHA-1 hashes of programs to CIRCL, never the files.</p>
-    <p class="hint"><label>abuse.ch Auth-Key (optional, free at auth.abuse.ch) adds MalwareBazaar's newest malware hashes at each update:
-      <input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="not set" style="width: 16em"></label></p>
-    <div class="progress"><div class="prow"><div class="track"><i></i></div><button class="stop" id="stop">Stop</button></div><div class="now" id="now"></div></div>
-    <div class="stats">
-      <div class="stat"><span>Signatures</span><b id="sigs">–</b><small id="rules">loading…</small></div>
-      <div class="stat" style="--c: var(--mint)"><span>Scanned</span><b id="files">0</b><small id="last">never</small></div>
-      <div class="stat" style="--c: var(--mint)" id="threatCard"><span>Threats</span><b id="threats">0</b><small>hash · YARA · cloud</small></div>
-      <div class="stat" style="--c: var(--mint)" id="suspCard"><span>Suspicious</span><b id="susp">0</b><small>heuristics</small></div>
-    </div>
-  </div>
-
-  <div class="side">
+  <div class="panel">
     <div class="radar">
-      <div class="r1"></div><div class="r2"></div><div class="r3"></div>
-      <span class="h"></span><span class="v"></span>
-      <div class="sweep"></div>
-      <span class="blip" style="left:18%;top:24%"></span><span class="blip" style="left:78%;top:30%"></span><span class="blip" style="left:70%;top:76%"></span>
+      <div class="r1"></div><div class="r2"></div><div class="sweep"></div>
       <img class="puff" src="assets/mascot.svg" alt="Puff the pufferfish on watch">
     </div>
+    <div>
+      <p class="eyebrow">On-device scan</p>
+      <div class="swap" id="text"><h1 id="head"></h1><p class="sub" id="sub"></p></div>
+      <div class="btns">
+        <button class="btn primary" id="quick" disabled title="Running programs, Downloads, Desktop and Startup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Quick scan</button>
+        <button class="btn ghost" id="full" disabled title="Every file on your fixed disks. The first run takes a while; later runs reuse the cache.">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Full scan</button>
+        <button class="btn ghost" id="custom" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Folder</button>
+        <button class="btn danger" id="qall">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine all</button>
+      </div>
+      <div class="progress"><div class="prow"><div class="track"><i></i></div><button class="stop" id="stop">Stop</button></div><div class="now" id="now"></div></div>
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat sig"><span>Signatures</span><b id="sigs">–</b><small id="rules">loading…</small></div>
+    <div class="stat"><span>Scanned</span><b id="files">0</b><small id="last">never</small></div>
+    <div class="stat" id="threatCard"><span>Threats</span><b id="threats">0</b><small>hash · YARA · cloud</small></div>
+    <div class="stat" id="suspCard"><span>Suspicious</span><b id="susp">0</b><small>heuristics</small></div>
+  </div>
+  <div class="card">
+    <h2><i></i>Activity</h2>
     <div class="log" id="log"><p><span class="m">$ waiting for a scan</span> <span class="cursor"></span></p></div>
   </div>
 </section>
 
-<section class="view hidden" id="qView">
-  <p class="eyebrow">Quarantine</p>
-  <h1>Locked away, <em style="font-style:normal;color:var(--primary)">not deleted</em></h1>
-  <p class="sub">Quarantined files are scrambled so they can't run. Restore one if it was a false alarm (it won't be flagged again), or delete it for good.</p>
+<section class="view page hidden" id="qView">
+  <div><p class="eyebrow" style="color:var(--primary)">Quarantine</p><h1>Locked away, <em>not deleted</em></h1>
+  <p class="sub">Quarantined files are scrambled so they can't run. Restore one if it was a false alarm (it won't be flagged again), or delete it for good.</p></div>
   <div class="qlist" id="qlist"></div>
 </section>
 
-<section class="view hidden" id="nView">
-  <p class="eyebrow">Notifications</p>
-  <h1>Found while you <em style="font-style:normal;color:var(--primary)">weren't looking</em></h1>
-  <p class="sub">Real-time protection, USB drives and scheduled scans collect here without opening the window. Quarantine or ignore them in one go.</p>
+<section class="view page hidden" id="nView">
+  <div><p class="eyebrow" style="color:var(--primary)">Notifications</p><h1>Found while you <em>weren't looking</em></h1>
+  <p class="sub">Real-time protection, USB drives and scheduled scans collect here without opening the window. Quarantine or ignore them in one go.</p></div>
   <div class="nbar">
     <label><input type="checkbox" class="check" id="nAll">Select all</label>
     <button class="btn danger" id="nQsel">Quarantine selected</button>
@@ -296,8 +259,28 @@
   <div class="qlist" id="nlist"></div>
 </section>
 
-<div class="toasts" id="toasts"></div>
+<section class="view page hidden" id="sView">
+  <div><p class="eyebrow" style="color:var(--primary)">Settings</p><h1>How Puff <em>keeps watch</em></h1></div>
+  <div class="settings">
+    <div class="group"><h2>Protection</h2>
+      <label class="toggle"><div><b>Real-time</b><small>Check new files in Downloads, Desktop, Startup, Temp and AppData as they arrive, and guard documents against ransomware.</small></div><input type="checkbox" id="realtime"><span class="switch"></span></label>
+      <label class="toggle"><div><b>Scan USB drives</b><small>Check USB sticks, SD cards and external disks when they are plugged in.</small></div><input type="checkbox" id="usb"><span class="switch"></span></label>
+      <label class="toggle"><div><b>Cloud check</b><small>Ask CIRCL hashlookup about programs. Only SHA-1 hashes are sent, never files.</small></div><input type="checkbox" id="cloud"><span class="switch"></span></label>
+    </div>
+    <div class="group"><h2>Schedule</h2>
+      <label class="toggle"><div><b>Daily scan</b><small>Run a quick scan when the app opens and the last one is over a day old.</small></div><input type="checkbox" id="daily"><span class="switch"></span></label>
+      <label class="toggle"><div><b>Weekly full scan</b><small>Run a full scan when the last one is over a week old and no other scan is running.</small></div><input type="checkbox" id="weekly"><span class="switch"></span></label>
+      <label class="toggle" id="autoWrap"><div><b>Start with Windows</b><small>Open minimized when you sign in, so real-time watching keeps running.</small></div><input type="checkbox" id="autostart"><span class="switch"></span></label>
+    </div>
+    <div class="group"><h2>Signatures</h2>
+      <label class="field"><b>abuse.ch Auth-Key</b><small>Optional and free at auth.abuse.ch. Adds MalwareBazaar's newest malware hashes at each update. Stored only on this device.</small>
+        <input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="not set"></label>
+    </div>
+  </div>
+</section>
+</main>
 
+<div class="toasts" id="toasts"></div>
 <template id="qtpl">
   <div class="qitem">
     <div class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
