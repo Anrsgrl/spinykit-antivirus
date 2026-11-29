@@ -824,3 +824,16 @@ pub fn set_icon(hwnd: isize, png: &[u8]) {
         if !icon.is_null() { unsafe { SendMessageW(hwnd as _, WM_SETICON, kind as usize, icon as isize) }; }
     }
 }
+
+pub const APP_ID: &str = "Spinykit.Antivirus";
+
+/// Lets an unpackaged exe send Windows notifications under its own name and icon (HKCU, no installer needed).
+pub fn register_app_id(dir: &std::path::Path, png: &[u8]) {
+    let icon = dir.join("icon.png");
+    let _ = std::fs::write(&icon, png);
+    let key = wide(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+    for (name, value) in [("DisplayName", "Spinykit Antivirus".to_string()), ("IconUri", icon.display().to_string())] {
+        let v = wide(value);
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), wide(name).as_ptr(), REG_SZ, v.as_ptr() as *const c_void, (v.len() * 2) as u32) };
+    }
+}

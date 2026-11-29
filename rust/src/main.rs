@@ -94,6 +94,16 @@ impl App {
         let _ = write_json(&data_dir().join("settings.json"), &self.settings.lock().unwrap());
     }
 
+    /// A Windows notification (Action Center) from "Spinykit Antivirus"; clicking it opens the window.
+    fn notify(&self, title: &str, text: &str) {
+        let icon = data_dir().join("icon.png");
+        let p = self.proxy.lock().unwrap().clone();
+        let _ = tauri_winrt_notification::Toast::new(sys::APP_ID).title(title).text1(text)
+            .icon(&icon, tauri_winrt_notification::IconCrop::Square, "Spinykit")
+            .on_activated(move |_| { let _ = p.send_event(UserEvent::Show); Ok(()) })
+            .show();
+    }
+
     /// Something the user should see while the window may be minimized: a toast in the page, an entry on the
     /// Notifications page, and a flashing taskbar button. A background-scan summary also plays the system sound.
     fn alert(&self, items: Vec<Value>, summary: Option<String>) {
@@ -225,6 +235,10 @@ impl App {
             *self.sigs.lock().unwrap() = Some(Arc::new(update::load_sigs(&data_dir(), false)));
         }
         self.js("updated", &[self.info(), json!(error)]);
+        match &error {
+            None => self.notify("Signatures updated", "Spinykit has the latest malware signatures."),
+            Some(e) => self.notify("Update failed", e),
+        }
     }
 
     /// `auto`: started by the daily/weekly schedule; its findings and a summary go to Notifications.
@@ -356,6 +370,10 @@ impl App {
         }
         let stopped = self.stop.load(Relaxed).then_some("stopped");
         self.js("done", &[json!(n), json!(stopped)]);
+        let threats = got.borrow().iter().filter(|i| i[0] == "threat").count();
+        let label = match what { "quick" => "Quick scan", "full" => "Full scan", _ => "Folder scan" };
+        self.notify(&format!("{label} {}", if stopped.is_some() { "stopped" } else { "finished" }),
+            &if threats > 0 { format!("{n} files checked, {threats} threats found") } else { format!("{n} files checked, all clear") });
         if auto {
             let items = got.into_inner();
             let threats = items.iter().filter(|i| i[0] == "threat").count();
@@ -735,6 +753,7 @@ fn main() -> wry::Result<()> {
         });
     }
 
+    sys::register_app_id(&data_dir(), include_bytes!("../../assets/icon.png"));
     let minimized = std::env::args().any(|a| a == "--minimized");
     let window = WindowBuilder::new()
         .with_title("Spinykit Antivirus")

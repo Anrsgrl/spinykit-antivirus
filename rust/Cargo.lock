@@ -3593,6 +3593,7 @@ dependencies = [
  "sha2 0.11.2",
  "tao",
  "tar",
+ "tauri-winrt-notification",
  "tray-icon",
  "walkdir",
  "windows-sys 0.61.2",
@@ -3815,6 +3816,17 @@ name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
+
+[[package]]
+name = "tauri-winrt-notification"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+ "windows-version",
+]
 
 [[package]]
 name = "tempfile"
