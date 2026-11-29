@@ -815,3 +815,12 @@ pub fn show_minimized_quietly(hwnd: isize) {
     unsafe { ShowWindow(hwnd as _, SW_SHOWMINNOACTIVE) };
     cloak(0);
 }
+
+/// Gives the window the mascot icon (title bar, taskbar, Alt+Tab). Windows reads PNG data as an icon resource.
+pub fn set_icon(hwnd: isize, png: &[u8]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, SendMessageW, WM_SETICON};
+    for (kind, px) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
+        let icon = unsafe { CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x30000, px, px, LR_DEFAULTCOLOR) };
+        if !icon.is_null() { unsafe { SendMessageW(hwnd as _, WM_SETICON, kind as usize, icon as isize) }; }
+    }
+}

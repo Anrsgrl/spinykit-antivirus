@@ -732,6 +732,7 @@ fn main() -> wry::Result<()> {
     let minimized = std::env::args().any(|a| a == "--minimized");
     let window = WindowBuilder::new()
         .with_title("Spinykit Antivirus")
+        .with_theme(Some(tao::window::Theme::Dark))
         .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 740.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(1000.0, 660.0))
         .with_visible(!minimized)
@@ -741,6 +742,10 @@ fn main() -> wry::Result<()> {
     // activate the window, so Windows shows it; tao still thinks it hidden (and would hide it again on its next
     // state change) until the user first opens it, when `synced` tells tao it is visible.
     let mut synced = !minimized;
+    {
+        use tao::platform::windows::WindowExtWindows;
+        sys::set_icon(window.hwnd(), include_bytes!("../../assets/icon.png"));
+    }
     if minimized {
         use tao::platform::windows::WindowExtWindows;
         sys::show_minimized_quietly(window.hwnd());

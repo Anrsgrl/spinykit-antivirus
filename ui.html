@@ -191,6 +191,11 @@
   .summary .toast.bad { --c: var(--red); } .summary .toast.warn { --c: var(--primary); }
   .summary .toast b em { color: var(--c); }
   .summary .toast.out { transform: translateY(-20px); }
+  /* in-app confirm */
+  dialog.ask { margin: auto; width: 380px; padding: 22px; border-radius: 16px; background: var(--card2); color: var(--foreground); border: 1px solid var(--border); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .3s var(--spring); }
+  dialog.ask::backdrop { background: rgb(0 0 0 / .55); backdrop-filter: blur(2px); }
+  dialog.ask b { display: block; font-size: 16px; font-weight: 700; } dialog.ask p { color: var(--muted-fg); font-size: 13.5px; margin-top: 6px; }
+  dialog.ask .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   @keyframes dropIn { from { opacity: 0; transform: translateY(-24px) scale(.97); } }
 
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
@@ -296,6 +301,7 @@
 
 <div class="toasts" id="toasts"></div>
 <div class="summary" id="summary"></div>
+<dialog class="ask" id="ask"><form method="dialog"><b></b><p></p><div class="row"><button class="btn ghost" value="">Cancel</button><button class="btn danger" value="ok"></button></div></form></dialog>
 <template id="qtpl">
   <div class="qitem qsel">
     <input type="checkbox" class="check">
@@ -513,9 +519,20 @@
     if (!await call()) { setState(...prev); log('m', '$', 'cancelled'); }  // folder dialog cancelled
   }
 
+  // in-app confirm; resolves true when the user presses the action button
+  function ask(title, msg, ok) {
+    const d = $('ask');
+    d.querySelector('b').textContent = title;
+    d.querySelector('p').textContent = msg;
+    d.querySelector('[value=ok]').textContent = ok;
+    d.returnValue = '';
+    d.showModal();
+    return new Promise(r => d.addEventListener('close', () => r(d.returnValue === 'ok'), { once: true }));
+  }
+
   async function quarantineAll() {
     const list = found.filter(f => f.kind === 'threat' && !f.done);
-    if (!list.length || !confirm(`Quarantine ${plural(list.length, 'file')}?`)) return;
+    if (!list.length || !await ask(`Quarantine ${plural(list.length, 'file')}?`, 'They are locked away and can be restored later.', 'Quarantine')) return;
     for (const f of list) await act(f.path, f.name, 'q');
   }
 
@@ -555,7 +572,7 @@
       };
       el.querySelector('.res').onclick = async () => gone(await api().restore(it.id), 'Restored');
       el.querySelector('.del').onclick = async () => {
-        if (confirm(`Delete ${it.path.split(/[\\/]/).pop()} for good? This can't be undone.`)) gone(await api().forget(it.id), 'Deleted for good');
+        if (await ask(`Delete ${it.path.split(/[\\/]/).pop()}?`, "It is deleted for good. This can't be undone.", 'Delete')) gone(await api().forget(it.id), 'Deleted for good');
       };
       list.append(el);
     }
@@ -564,7 +581,7 @@
   // Restore or delete several quarantined files; one toast for the batch.
   async function qBulk(ids, how) {
     if (!ids.length) return;
-    if (how === 'del' && !confirm(`Delete ${plural(ids.length, 'file')} for good? This can't be undone.`)) return;
+    if (how === 'del' && !await ask(`Delete ${plural(ids.length, 'file')}?`, "They are deleted for good. This can't be undone.", 'Delete')) return;
     const errors = [];
     for (const id of ids) {
       const res = how === 'del' ? await api().forget(id) : await api().restore(id);
@@ -650,9 +667,9 @@
     $('upd').onclick = update;
     $('nAll').onchange = e => { for (const c of $('nlist').querySelectorAll('input')) c.checked = e.target.checked; };
     $('nQsel').onclick = () => noteAct(picked(), 'q');
-    $('nQall').onclick = () => notes.length && confirm(`Quarantine every file in ${plural(notes.length, 'notification')}?`) && noteAct(notes, 'q');
+    $('nQall').onclick = async () => notes.length && await ask(`Quarantine every file in ${plural(notes.length, 'notification')}?`, 'They are locked away and can be restored later.', 'Quarantine') && noteAct(notes, 'q');
     $('nIsel').onclick = () => noteAct(picked(), 'i');
-    $('nClear').onclick = async () => { if (!confirm(`Clear ${plural(notes.length, 'notification')}?`)) return; await api().notes_remove(null); loadNotes(); };
+    $('nClear').onclick = async () => { if (!await ask(`Clear ${plural(notes.length, 'notification')}?`, 'The files themselves are not touched.', 'Clear')) return; await api().notes_remove(null); loadNotes(); };
     $('qAll').onchange = e => { for (const c of $('qlist').querySelectorAll('input')) c.checked = e.target.checked; };
     $('qRsel').onclick = () => qBulk(qPicked(), 'res');
     $('qDsel').onclick = () => qBulk(qPicked(), 'del');
