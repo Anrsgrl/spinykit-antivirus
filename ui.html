@@ -28,6 +28,7 @@
 
   /* sidebar */
   aside { width: 228px; flex: none; display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--border); padding: 18px 12px 14px; }
+  aside > *, nav a { flex-shrink: 0; } aside { overflow-y: auto; } /* short windows: scroll instead of squeezing the tabs */
   .logo { display: flex; align-items: center; gap: 10px; padding: 0 8px 22px; font: 700 20px var(--display); letter-spacing: -.02em; }
   .logo img { width: 34px; height: 34px; }
   .logo span { color: var(--primary); }
