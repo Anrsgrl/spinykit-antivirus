@@ -152,6 +152,7 @@
   .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-right: 8px; cursor: pointer; }
   .check { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
   .qitem.nitem { grid-template-columns: 18px 38px minmax(0, 1fr); }
+  .qitem.nitem.info { grid-template-columns: 38px minmax(0, 1fr); }
   .qitem.qsel { grid-template-columns: 18px 40px minmax(0, 1fr) auto; }
   .nitem .qicon { width: 38px; height: 38px; color: var(--c); background: color-mix(in oklab, var(--c) 8%, transparent); border-color: color-mix(in oklab, var(--c) 18%, transparent); }
   .nitem:hover { border-color: color-mix(in oklab, var(--c) 30%, transparent); }
@@ -219,7 +220,8 @@
   <nav>
     <a class="on" data-view="scanView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Scan</a>
     <a data-view="qView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine <small id="qCount">0</small></a>
-    <a data-view="nView" title="What real-time, USB and scheduled scans found while you were away"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Notifications <small id="nCount">0</small></a>
+    <a data-view="nView" title="Threats and suspicious files found by real-time protection, USB checks and scheduled scans"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>Detections <small id="nCount">0</small></a>
+    <a data-view="iView" title="Finished scans and other news"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Notifications <small id="iCount">0</small></a>
     <a data-view="sView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</a>
   </nav>
   <div class="foot">
@@ -278,7 +280,7 @@
 </section>
 
 <section class="view page hidden" id="nView">
-  <div><p class="eyebrow" style="color:var(--primary)">Notifications</p><h1>Found while you <em>weren't looking</em></h1>
+  <div><p class="eyebrow" style="color:var(--primary)">Detections</p><h1>Found while you <em>weren't looking</em></h1>
   <p class="sub">Real-time protection, USB drives and scheduled scans collect here without opening the window. Quarantine or ignore them in one go.</p></div>
   <div class="nbar">
     <label><input type="checkbox" class="check" id="nAll">Select all</label>
@@ -288,6 +290,13 @@
     <button class="btn ghost" id="nClear">Clear</button>
   </div>
   <div class="qlist" id="nlist"></div>
+</section>
+
+<section class="view page hidden" id="iView">
+  <div><p class="eyebrow" style="color:var(--primary)">Notifications</p><h1>What Puff <em>has been up to</em></h1>
+  <p class="sub">Finished scans and other news. Anything risky goes to Detections.</p></div>
+  <div class="nbar"><button class="btn ghost" id="iClear">Clear</button></div>
+  <div class="qlist" id="ilist"></div>
 </section>
 
 <section class="view page hidden" id="sView">
@@ -499,7 +508,7 @@
         const what = autoRun === 'quick' ? 'Daily quick scan' : 'Weekly full scan';
         toast(threats ? `${what}: <em>${plural(threats, 'threat')}</em>` : susp ? `${what}: ${susp} suspicious` : `${what}: all clear`,
           `${plural(n, 'file')} checked at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}`,
-          [...(threats ? [['Quarantine all', 'danger', quarantineAll]] : []), ['View notifications', 'ghost', () => show('nView')]], 'summary ' + (threats ? 'bad' : susp ? 'warn' : 'ok'));
+          [...(threats ? [['Quarantine all', 'danger', quarantineAll]] : []), ...(threats || susp ? [['View detections', 'ghost', () => show('nView')]] : [])], 'summary ' + (threats ? 'bad' : susp ? 'warn' : 'ok'));
       }
     },
     updated(info, error) {
@@ -575,7 +584,7 @@
     v.classList.add('enter');
     requestAnimationFrame(() => requestAnimationFrame(() => v.classList.remove('enter')));
     if (id === 'qView') renderQuarantine(await api().quarantine_list());
-    if (id === 'nView') loadNotes();
+    if (id === 'nView' || id === 'iView') loadNotes();
   }
 
   function renderQuarantine(items) {
@@ -627,10 +636,14 @@
   const qEvery = () => [...$('qlist').querySelectorAll('input')].map(c => c.dataset.id);
 
   // Notifications: stored by the engine (notifications.json), newest first here
-  let notes = [];
+  let notes = [], infos = [];
   async function loadNotes() {
     const r = await api().notes();
-    notes = (r.items || []).slice().reverse();
+    const all = (r.items || []).slice().reverse();
+    notes = all.filter(n => n.kind !== 'info');  // Detections
+    infos = all.filter(n => n.kind === 'info');  // Notifications: scan results and news
+    $('iCount').textContent = infos.length;
+    if (!$('iView').classList.contains('hidden')) renderInfos();
     const open = !$('nView').classList.contains('hidden');
     if (open) api().notes_seen();
     const unread = open ? 0 : notes.filter(n => n.time > (r.seen || 0)).length;
@@ -639,13 +652,33 @@
     if (open) renderNotes();
   }
 
+  function renderInfos() {
+    const list = $('ilist');
+    list.innerHTML = '';
+    $('iClear').disabled = !infos.length;
+    if (!infos.length) {
+      list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>Nothing yet. Finished scans show up here.</p></div>';
+      return;
+    }
+    for (const n of infos) {
+      const el = $('ntpl').content.firstElementChild.cloneNode(true);
+      el.querySelector('input').remove();
+      el.classList.add('info');
+      el.style.setProperty('--c', 'var(--mint)');
+      el.querySelector('b').textContent = n.name;
+      el.querySelector('.r').textContent = 'scan';
+      el.querySelector('.p').textContent = new Date(n.time * 1000).toLocaleString();
+      list.append(el);
+    }
+  }
+
   function renderNotes() {
     const list = $('nlist');
     list.innerHTML = '';
     $('nAll').checked = false;
     for (const id of ['nQsel', 'nQall', 'nIsel', 'nClear']) $(id).disabled = !notes.length;
     if (!notes.length) {
-      list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>No notifications. Puff kept watch and saw nothing.</p></div>';
+      list.innerHTML = '<div class="empty"><img src="assets/mascot.svg" alt=""><p>No detections. Puff kept watch and saw nothing.</p></div>';
       return;
     }
     const color = { threat: 'var(--red)', suspicious: 'var(--primary)', info: 'var(--mint)' };
@@ -698,9 +731,10 @@
     $('upd').onclick = update;
     $('nAll').onchange = e => { for (const c of $('nlist').querySelectorAll('input')) c.checked = e.target.checked; };
     $('nQsel').onclick = () => noteAct(picked(), 'q');
-    $('nQall').onclick = async () => notes.length && await ask(`Quarantine every file in ${plural(notes.length, 'notification')}?`, 'They are locked away and can be restored later.', 'Quarantine') && noteAct(notes, 'q');
+    $('nQall').onclick = async () => notes.length && await ask(`Quarantine every file in ${plural(notes.length, 'detection')}?`, 'They are locked away and can be restored later.', 'Quarantine') && noteAct(notes, 'q');
     $('nIsel').onclick = () => noteAct(picked(), 'i');
-    $('nClear').onclick = async () => { if (!await ask(`Clear ${plural(notes.length, 'notification')}?`, 'The files themselves are not touched.', 'Clear')) return; await api().notes_remove(null); loadNotes(); };
+    $('iClear').onclick = async () => { if (!await ask(`Clear ${plural(infos.length, 'notification')}?`, 'Only this list is cleared.', 'Clear')) return; await api().notes_remove(infos.map(n => n.id)); loadNotes(); };
+    $('nClear').onclick = async () => { if (!await ask(`Clear ${plural(notes.length, 'detection')}?`, 'Only the list is cleared; the files are not touched.', 'Clear')) return; await api().notes_remove(notes.map(n => n.id)); loadNotes(); };
     $('qAll').onchange = e => { for (const c of $('qlist').querySelectorAll('input')) c.checked = e.target.checked; };
     $('qRsel').onclick = () => qBulk(qPicked(), 'res');
     $('qDsel').onclick = () => qBulk(qPicked(), 'del');
