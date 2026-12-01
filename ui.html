@@ -620,13 +620,13 @@
   // in-app confirm; resolves true when the user presses the action button
 
   const TOUR = [
-    [null, 'Welcome', 'Hi, I'm Puff', 'Spinykit keeps malware off your PC. Everything is checked here on your computer and nothing is uploaded. Let me show you around, it takes 30 seconds.'],
+    [null, 'Welcome', "Hi, I'm Puff", 'Spinykit keeps malware off your PC. Everything is checked here on your computer and nothing is uploaded. Let me show you around, it takes 30 seconds.'],
     ['scanView', 'Scan', 'Check your PC any time', 'Quick scan looks where malware usually hides: running programs, startup, Downloads and Desktop. Full scan checks every file. You can also pick a folder.'],
-    ['qView', 'Quarantine', 'Threats are locked away', 'Anything dangerous goes here, where it can't run. Restore it if you trust it, or delete it for good.'],
+    ['qView', 'Quarantine', 'Threats are locked away', "Anything dangerous goes here, where it can't run. Restore it if you trust it, or delete it for good."],
     ['nView', 'Detections', 'What protection caught', 'Real-time protection watches new files and programs. Anything it blocks or finds suspicious shows up here.'],
     ['iView', 'Notifications', 'Finished scans', 'Summaries of quick, full and scheduled scans land here.'],
     ['sView', 'Settings', 'Set it and forget it', 'Real-time protection, daily scans and signature updates are on by default. Signatures update by themselves every day.'],
-    [null, 'All set', 'You're protected', 'Spinykit keeps running in the tray when you close the window. Run a quick scan now to see it work.'],
+    [null, 'All set', "You're protected", 'Spinykit keeps running in the tray when you close the window. Run a quick scan now to see it work.'],
   ];
   function tour() {
     const t = $('tour'), card = t.querySelector('.tcard');
