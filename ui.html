@@ -152,10 +152,10 @@
   .nbar label { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-right: 8px; cursor: pointer; }
   .check { appearance: none; margin: 0; flex: none; width: 18px; height: 18px; border-radius: 6px; border: 1.5px solid color-mix(in oklab, var(--muted-fg) 55%, transparent);
     background: var(--background); cursor: pointer; display: grid; place-content: center; transition: background .15s, border-color .15s, box-shadow .15s; }
-  .check::after { content: ""; width: 9px; height: 5px; border: solid var(--primary-fg); border-width: 0 0 2px 2px; transform: rotate(-45deg) scale(0); margin-top: -2px; transition: transform .15s var(--spring); }
+  .check::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--primary); transform: scale(0); transition: transform .15s var(--spring); }
   .check:hover { border-color: var(--primary); }
-  .check:checked { background: var(--primary); border-color: var(--primary); }
-  .check:checked::after { transform: rotate(-45deg) scale(1); }
+  .check:checked { border-color: var(--primary); }
+  .check:checked::after { transform: scale(1); }
   .check:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(232 178 104 / .3); }
   .qitem.nitem { grid-template-columns: 18px 38px minmax(0, 1fr); }
   .qitem.nitem.info { grid-template-columns: 38px minmax(0, 1fr); }
