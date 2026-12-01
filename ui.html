@@ -205,7 +205,7 @@
   .toast { padding: 14px 16px; border-radius: 14px; background: var(--card2); border: 1px solid rgb(224 127 116 / .35); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .45s var(--spring); transition: opacity .3s, transform .3s; }
   .toast.info { border-color: var(--border); }
   .toast.out { opacity: 0; transform: translateX(30px); }
-  .toast b { display: block; font-weight: 700; } .toast b em { font-style: normal; color: var(--red); }
+  .toast b { display: block; font-weight: 700; } .toast b em { font-style: normal; color: var(--red); } .toast b em.ok { color: var(--mint); }
   .toast p { font: 11.5px var(--mono); color: var(--muted-fg); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .toast .row { display: flex; gap: 8px; margin-top: 10px; }
   .toast .btn { height: 32px; padding: 0 11px; font-size: 13px; border-radius: 9px; white-space: nowrap; }
@@ -576,6 +576,11 @@
       showInfo(info);
       if (error) log('bad', '[fail]', `Update failed: ${error}`);
       else log('ok', '[ ok ]', `Signatures updated · ${(info.hashes + (info.clam || 0)).toLocaleString()} signatures · ${(info.rules + (info.deep || 0)).toLocaleString()} rules (${info.release})`);
+    },
+    newVersion(tag) {
+      toast(`Spinykit <em class="ok">${tag}</em> is out`, 'A newer version is ready. Your settings and quarantine stay.', [
+        ['Download', '', () => api().open_url('https://github.com/spinykit/spinykit-antivirus/releases/latest/download/SpinykitSetup.exe')],
+      ], 'info');
     },
     realtime(findings) {
       for (const [kind, name, path] of findings) findingRow(kind, name, path, '[live]');

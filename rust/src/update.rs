@@ -151,6 +151,19 @@ fn sha256_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_ascii_hexdigit()).filter(|h| h.len() == 64).map(str::to_lowercase).collect()
 }
 
+/// Tag of a newer app release on GitHub, if there is one.
+pub fn newer_app() -> Option<String> {
+    let r: Value = serde_json::from_slice(&fetch("https://api.github.com/repos/spinykit/spinykit-antivirus/releases/latest", None).ok()?).ok()?;
+    let tag = r["tag_name"].as_str()?.to_string();
+    newer(&tag, env!("CARGO_PKG_VERSION")).then_some(tag)
+}
+
+/// "v0.6.0" vs "0.5.0", compared number by number.
+pub fn newer(tag: &str, current: &str) -> bool {
+    let nums = |s: &str| s.trim_start_matches('v').split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    nums(tag) > nums(current)
+}
+
 pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     let e = |x: io::Error| x.to_string();
     std::fs::create_dir_all(dir).map_err(e)?;

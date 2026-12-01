@@ -248,6 +248,10 @@ impl App {
             None => self.notify("Signatures updated", "Spinykit has the latest malware signatures."),
             Some(e) => self.notify("Update failed", e),
         }
+        if let Some(tag) = update::newer_app() {
+            self.js("newVersion", &[json!(tag)]);
+            self.notify("A new Spinykit is out", &format!("Version {tag} is ready to download."));
+        }
     }
 
     /// `auto`: started by the daily/weekly schedule; its findings and a summary go to Notifications.

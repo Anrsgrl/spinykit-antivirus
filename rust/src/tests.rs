@@ -1688,3 +1688,11 @@ fn download_address_from_mark_of_the_web() {
     assert_eq!(crate::engine::normal_url(&url), "evil.example/payload.exe");
     assert_eq!(crate::engine::normal_url("http://evil.example/payload.exe"), "evil.example/payload.exe");
 }
+
+#[test]
+fn app_version_compare() {
+    assert!(crate::update::newer("v0.6.0", "0.5.0"));
+    assert!(crate::update::newer("v0.10.0", "0.9.9"));
+    assert!(!crate::update::newer("v0.5.0", "0.5.0"));
+    assert!(!crate::update::newer("v0.4.9", "0.5.0"));
+}
