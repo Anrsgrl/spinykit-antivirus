@@ -49,4 +49,4 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM spinykit.exe /F"; Flags: runhid
 Type: filesandordirs; Name: "{localappdata}\Spinykit"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Spinykit"; Flags: deletevalue uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Spinykit"; Flags: uninsdeletevalue
