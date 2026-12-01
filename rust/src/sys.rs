@@ -49,6 +49,15 @@ pub fn from_internet(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Where a browser downloaded the file from (HostUrl in its Mark-of-the-Web), when it says.
+pub fn download_url(path: &Path) -> Option<String> {
+    let mut ads = path.as_os_str().to_owned();
+    ads.push(":Zone.Identifier");
+    let text = std::fs::read(&ads).ok()?;
+    String::from_utf8_lossy(&text).lines().find_map(|l| l.trim().strip_prefix("HostUrl=").map(str::to_string))
+        .filter(|u| u.starts_with("http"))
+}
+
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {

@@ -1676,3 +1676,15 @@ fn suspend_and_resume_a_process() {
     assert!(crate::sys::kill(child.id()));
     let _ = child.wait();
 }
+
+#[test]
+fn download_address_from_mark_of_the_web() {
+    let d = std::env::temp_dir().join("spiny-motw");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("a.exe");
+    std::fs::write(&f, b"x").unwrap();
+    std::fs::write(format!("{}:Zone.Identifier", f.display()), "[ZoneTransfer]\nZoneId=3\nHostUrl=https://Evil.example/Payload.exe/\n").unwrap();
+    let url = crate::sys::download_url(&f).unwrap();
+    assert_eq!(crate::engine::normal_url(&url), "evil.example/payload.exe");
+    assert_eq!(crate::engine::normal_url("http://evil.example/payload.exe"), "evil.example/payload.exe");
+}

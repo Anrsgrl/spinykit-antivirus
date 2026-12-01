@@ -162,6 +162,16 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         if let Ok(csv) = fetch(&format!("https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv"), None) {
             hashes.extend(sha256_tokens(&String::from_utf8_lossy(&csv)));
         } // an error message would carry the URL, so the key: not passed on
+        // URLhaus: addresses that served malware in the last 30 days, to flag downloads by where they came from
+        if let Ok(csv) = fetch(&format!("https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv"), None) {
+            let urls: std::collections::BTreeSet<String> = String::from_utf8_lossy(&csv).lines().filter(|l| !l.starts_with('#'))
+                .filter_map(|l| l.split("\",\"").nth(2)).map(crate::engine::normal_url).collect();
+            if urls.len() > 1000 {
+                let _ = std::fs::write(dir.join("urlhaus.txt"), urls.into_iter().collect::<Vec<_>>().join("
+") + "
+");
+            }
+        }
     }
     // the source drops older entries over time; malware stays malware, so keep what we had (capped for RAM)
     let old = std::fs::read_to_string(dir.join("hashes.txt")).unwrap_or_default();

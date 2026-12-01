@@ -885,6 +885,26 @@ pub struct Entry {
     pub hits: Vec<String>,
 }
 
+/// URLhaus's malware download addresses (`urlhaus.txt`, written by the update when an abuse.ch key is set).
+/// Read again whenever the update rewrites the file: the app runs for days.
+pub fn bad_url(url: &str) -> bool {
+    static LIST: std::sync::Mutex<(Option<std::time::SystemTime>, Option<HashSet<String>>)> = std::sync::Mutex::new((None, None));
+    let file = crate::store::data_dir().join("urlhaus.txt");
+    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let mut list = LIST.lock().unwrap();
+    if list.0 != mtime || list.1.is_none() {
+        *list = (mtime, Some(std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect()));
+    }
+    list.1.as_ref().is_some_and(|l| l.contains(&normal_url(url)))
+}
+
+/// Lower-case, no scheme, no trailing slash: URLhaus lists http and https forms of the same address.
+pub fn normal_url(url: &str) -> String {
+    let u = url.trim().to_lowercase();
+    let u = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).unwrap_or(&u);
+    u.trim_end_matches('/').to_string()
+}
+
 fn heuristics(path: &Path, in_downloads: bool) -> Vec<&'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ext = ext_of(&name);
@@ -1031,6 +1051,9 @@ pub fn check_file(path: &Path, sigs: &Sigs, scanner: &mut Scanners, cached: Opti
             let kind = if (soft && list_kind == "suspicious") || (package && h.starts_with("Script:")) { "suspicious" } else { clam_kind(h) };
             found.push(finding(kind, h, &shown));
         }
+    }
+    if depth == 0 && let Some(url) = sys::download_url(path).filter(|u| bad_url(u)) {
+        found.push(finding("threat", format!("Downloaded from a known malware address (URLhaus): {url}"), &shown));
     }
     if depth == 0 {
         let reasons = heuristics(path, in_downloads);
