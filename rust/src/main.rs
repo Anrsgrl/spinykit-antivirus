@@ -592,11 +592,16 @@ impl App {
     fn ransomware(&self, decoy: &std::path::Path) {
         let me = std::process::id();
         let who: Vec<(u32, String)> = sys::lockers(decoy).into_iter().filter(|(pid, _)| *pid != me).collect();
+        // an unsigned program writing our hidden decoy is stopped at once; signed ones (Explorer, OneDrive, the
+        // search indexer) only get named, since they touch files for the user
+        let stopped: Vec<u32> = who.iter().filter(|(_, exe)| !sys::is_signed(std::path::Path::new(exe)))
+            .filter(|(pid, _)| sys::kill(*pid)).map(|(pid, _)| *pid).collect();
         let mut name = "Ransomware behaviour: protected decoy file was changed".to_string();
         let path = match who.first() {
             Some((_, exe)) => {
                 let list: Vec<String> = who.iter().map(|(pid, exe)| format!("{} (pid {pid})", exe.rsplit('\\').next().unwrap_or(exe))).collect();
                 name += &format!(" by {}", list.join(", "));
+                if !stopped.is_empty() { name += " (process stopped)"; }
                 exe.clone() // so Quarantine acts on the program, not on our decoy
             }
             None => decoy.to_string_lossy().into(),
