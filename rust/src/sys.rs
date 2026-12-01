@@ -111,6 +111,18 @@ pub fn command_line(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(text))
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(h: HANDLE) -> i32;
+    fn NtResumeProcess(h: HANDLE) -> i32;
+}
+
+/// Freezes (or thaws) every thread of a process: a new program waits while it is checked.
+pub fn suspend(pid: u32, on: bool) -> bool {
+    let Some(h) = open(pid, PROCESS_SUSPEND_RESUME) else { return false };
+    unsafe { (if on { NtSuspendProcess(h.0) } else { NtResumeProcess(h.0) }) >= 0 }
+}
+
 /// Stops a process and waits up to 2 s for it to exit, so its program file can be moved afterwards.
 pub fn kill(pid: u32) -> bool {
     let Some(h) = open(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else { return false };

@@ -1667,3 +1667,12 @@ fn office_macro_security_switched_off() {
     assert_eq!(got, [("VBAWarnings=1".to_string(), "Office runs all macros without asking".to_string()),
                      ("AccessVBOM=1".into(), "Programs may rewrite Office macros (VBA project access on)".into())]);
 }
+
+#[test]
+fn suspend_and_resume_a_process() {
+    let mut child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    assert!(crate::sys::suspend(child.id(), true));
+    assert!(crate::sys::suspend(child.id(), false));
+    assert!(crate::sys::kill(child.id()));
+    let _ = child.wait();
+}

@@ -494,7 +494,7 @@ impl App {
         let mut seen = HashMap::new();
         let mut deep_seen: HashSet<PathBuf> = HashSet::new();
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(200)); // listing PIDs is ~0.1 ms; a new program is caught early
             let now: HashSet<u32> = sys::pids().into_iter().collect();
             let new: Vec<(u32, PathBuf)> = now.difference(&known).filter_map(|&p| Some((p, sys::image(p)?))).collect();
             known = now;
@@ -507,13 +507,18 @@ impl App {
             let mut scanner = engine::Scanners::new(&sigs);
             let ignored = store::load_ignore(&data_dir().join("ignore.json"));
             let mut late = vec![];
+            let deep = update::has_body_rules(&data_dir());
             for (pid, exe) in new {
+                // an unsigned program from the user's folders, run for the first time, waits frozen until it is checked
+                let first = exe.starts_with(&home) && !deep_seen.contains(&exe) && !sys::is_signed(&exe);
+                let frozen = first && sys::suspend(pid, true);
                 let (found, stopped) = engine::check_process(pid, &exe, &sigs, &mut scanner, &mut seen, &ignored);
                 if found.is_empty() {
-                    if exe.starts_with(&home) && !deep_seen.contains(&exe) && !sys::is_signed(&exe) {
+                    if first {
                         deep_seen.insert(exe.clone());
-                        late.push((pid, exe));
+                        if deep { late.push((pid, exe, frozen)); continue; }
                     }
+                    if frozen { sys::suspend(pid, false); }
                     continue;
                 }
                 let program_bad = found.iter().any(|f| !f.name.contains("(command line: "));
@@ -525,21 +530,27 @@ impl App {
             }
             // an unsigned program from the user's folders also gets ClamAV's body rules: in a child process, in the
             // background (~3 s, while it already runs), then it is stopped and quarantined if they flag it
-            if !late.is_empty() && update::has_body_rules(&data_dir()) {
+            if !late.is_empty() {
                 let app = self.clone();
                 std::thread::spawn(move || app.late_check(late));
             }
         }
     }
 
-    fn late_check(&self, late: Vec<(u32, PathBuf)>) {
-        let files: Vec<(PathBuf, bool)> = late.iter().map(|(_, p)| (p.clone(), false)).collect();
-        for (path, _, found) in deep_check(&files).unwrap_or_default() {
+    fn late_check(&self, late: Vec<(u32, PathBuf, bool)>) {
+        let files: Vec<(PathBuf, bool)> = late.iter().map(|(_, p, _)| (p.clone(), false)).collect();
+        let results = deep_check(&files).unwrap_or_default();
+        let bad: HashSet<&PathBuf> = results.iter().filter(|(_, _, f)| f.iter().any(|f| f.kind == "threat")).map(|(p, _, _)| p).collect();
+        // clean (or the check failed): let the program run on
+        for (pid, p, frozen) in &late {
+            if *frozen && !bad.contains(p) { sys::suspend(*pid, false); }
+        }
+        for (path, _, found) in results {
             let found: Vec<_> = found.into_iter().filter(|f| f.kind == "threat").collect();
             if found.is_empty() {
                 continue;
             }
-            let stopped = late.iter().filter(|(pid, p)| *p == path && sys::image(*pid).as_ref() == Some(p)).fold(false, |s, (pid, _)| sys::kill(*pid) | s);
+            let stopped = late.iter().filter(|(pid, p, _)| *p == path && sys::image(*pid).as_ref() == Some(p)).fold(false, |s, (pid, _, _)| sys::kill(*pid) | s);
             let moved = store::quarantine(&path.to_string_lossy(), &found[0].name, &Self::qdir()).is_ok();
             let note = match (stopped, moved) { (true, true) => " (process stopped, file quarantined)", (_, true) => " (file quarantined)", (true, _) => " (process stopped)", _ => "" };
             self.alert(found.iter().map(|f| json!([f.kind, format!("{}{note}", f.name), f.path])).collect(), None);
