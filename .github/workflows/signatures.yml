@@ -38,5 +38,5 @@ jobs:
       - name: Publish
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release view signatures || gh release create signatures --title "Signatures" --notes "Daily signature bundle for the app." --prerelease
+          gh release view signatures || gh release create signatures --title "Signatures (automatic, not a download)" --notes "The app downloads this bundle by itself every day. To install Spinykit, use the latest release instead." --prerelease
           gh release upload signatures signatures.zip --clobber

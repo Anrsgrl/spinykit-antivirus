@@ -13,7 +13,7 @@ Free, open-source malware protection for Windows. Every file is checked on your 
 ![license](https://img.shields.io/badge/license-GPL--3.0-8ccaae?style=flat-square)
 [![signatures](https://img.shields.io/github/actions/workflow/status/spinykit/spinykit-antivirus/signatures.yml?style=flat-square&label=signatures)](https://github.com/spinykit/spinykit-antivirus/actions/workflows/signatures.yml)
 
-**[Download](https://github.com/spinykit/spinykit-antivirus/releases)** · **[spinykit.com](https://spinykit.com)** · **[Report a vulnerability](SECURITY.md)**
+**[⬇️ Download for Windows](https://github.com/spinykit/spinykit-antivirus/releases/latest/download/SpinykitSetup.exe)** · **[spinykit.com](https://spinykit.com)** · **[Report a vulnerability](SECURITY.md)**
 
 </div>
 
@@ -43,10 +43,9 @@ The bundle is rebuilt every day by [GitHub Actions](.github/workflows/signatures
 
 ## Download
 
-Get `SpinykitSetup.exe` from [Releases](https://github.com/spinykit/spinykit-antivirus/releases). It installs for the current user, with no admin prompt.
-
-> [!NOTE]
-> The app is not code-signed yet, so Windows SmartScreen may say "Windows protected your PC". Choose **More info → Run anyway**.
+1. **[Download SpinykitSetup.exe](https://github.com/spinykit/spinykit-antivirus/releases/latest/download/SpinykitSetup.exe)**
+2. Open it. If Windows says "Windows protected your PC", click **More info → Run anyway** (the app is not code-signed yet).
+3. Click **Install**. No admin password needed, and signatures update by themselves.
 
 ## Privacy
 
@@ -61,7 +60,12 @@ Get `SpinykitSetup.exe` from [Releases](https://github.com/spinykit/spinykit-ant
 - **windows-sys** for Authenticode, process memory, Restart Manager and change notifications
 - **Inno Setup** installer, built by [GitHub Actions](.github/workflows/release.yml)
 
-## Build
+## Security
+
+Found a vulnerability? Please report it privately: see [SECURITY.md](SECURITY.md).
+
+<details>
+<summary><b>Build from source</b> (for developers)</summary>
 
 ```powershell
 cd rust
@@ -70,9 +74,7 @@ cargo build --release
 
 `WebView2Loader.dll` is copied next to `spinykit.exe` by the build. Run the tests with `cargo test --release`.
 
-## Security
-
-Found a vulnerability? Please report it privately: see [SECURITY.md](SECURITY.md).
+</details>
 
 ## License
 

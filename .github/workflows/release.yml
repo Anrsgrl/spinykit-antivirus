@@ -24,4 +24,4 @@ jobs:
         with: { name: installer, path: dist/*.exe }
       - if: github.ref_type == 'tag'
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create ${{ github.ref_name }} dist/*.exe --title "Spinykit Antivirus ${{ github.ref_name }}" --generate-notes
+        run: gh release create ${{ github.ref_name }} dist/*.exe --title "Spinykit Antivirus ${{ github.ref_name }}" --notes-file installer/release-notes.md --latest
