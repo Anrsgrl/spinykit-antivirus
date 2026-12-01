@@ -189,6 +189,11 @@
   .keyRow { display: flex; gap: 8px; flex-wrap: wrap; }
   .keyRow input { flex: 1; min-width: 220px; max-width: 420px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: 13px var(--mono); outline: none; }
   .keyRow input:focus { border-color: rgb(232 178 104 / .6); box-shadow: 0 0 0 3px rgb(232 178 104 / .15); }
+  .link { text-decoration: none; color: inherit; } .link:hover .chev { color: var(--primary); }
+  .group .link + .link, .group .kv + .kv { border-top: 1px solid var(--border); }
+  .kv { display: flex; justify-content: space-between; gap: 16px; padding: 12px 18px; font-size: 13.5px; }
+  .kv span { color: var(--muted-fg); } .kv b { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+  .fine { color: var(--muted-fg); font-size: 12px; padding: 0 4px; }
   .src { cursor: default; } .src:hover { background: none; }
   .pill { flex: none; font: 600 10.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 4px 9px; border-radius: 99px; color: var(--mint); background: color-mix(in oklab, var(--mint) 14%, transparent); }
   .pill.off { color: var(--muted-fg); background: color-mix(in oklab, var(--muted-fg) 14%, transparent); }
@@ -222,13 +227,14 @@
 </head>
 <body>
 <aside>
-  <div class="logo"><img src="assets/mark.svg" alt=""><div><b>Spiny<span>kit</span></b><small>Antivirus · v0.5</small></div></div>
+  <div class="logo"><img src="assets/mark.svg" alt=""><div><b>Spiny<span>kit</span></b><small>Antivirus · v<span id="ver">0.5.0</span></small></div></div>
   <nav>
     <a class="on" data-view="scanView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 3 8.3 7 10 4-1.7 7-5.6 7-10V6z"/></svg>Scan</a>
     <a data-view="qView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Quarantine <small id="qCount">0</small></a>
     <a data-view="nView" title="Threats and suspicious files found by real-time protection, USB checks and scheduled scans"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>Detections <small id="nCount">0</small></a>
     <a data-view="iView" title="Finished scans and other news"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></svg>Notifications <small id="iCount">0</small></a>
     <a data-view="sView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>Settings</a>
+    <a data-view="aView"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>About</a>
   </nav>
   <div class="foot">
     <div class="chip" id="rtBadge" title="While this app is open: new files in Downloads, Desktop, Startup, Temp and AppData are checked as they arrive, new programs as they start, and decoy documents guard against ransomware">
@@ -303,6 +309,31 @@
   <p class="sub">Finished scans and other news. Anything risky goes to Detections.</p></div>
   <div class="nbar"><button class="btn ghost" id="iClear">Clear</button></div>
   <div class="qlist" id="ilist"></div>
+</section>
+
+<section class="view page hidden" id="aView">
+  <div><p class="eyebrow" style="color:var(--primary)">About</p><h1>Spinykit <em>Antivirus</em></h1>
+  <p class="sub">Free and open source. Every file is checked on this PC and never leaves it.</p></div>
+  <div class="settings">
+    <div class="group"><h2>This copy</h2>
+      <div class="kv"><span>Version</span><b id="aVer">0.5.0</b></div>
+      <div class="kv"><span>Signatures</span><b id="aSigs">–</b></div>
+      <div class="kv"><span>YARA rules</span><b id="aRules">–</b></div>
+      <div class="kv"><span>Last update</span><b id="aUpd">–</b></div>
+    </div>
+    <div class="group"><h2>Links</h2>
+      <a class="toggle link" data-url="https://spinykit.com"><div><b>Website</b><small>spinykit.com</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+      <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus"><div><b>Source code</b><small>github.com/spinykit/spinykit-antivirus</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+      <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus/releases"><div><b>Releases</b><small>Download the latest installer</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+      <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus/security/policy"><div><b>Report a vulnerability</b><small>Privately, by email or GitHub. We reply within 3 working days.</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+      <a class="toggle link" data-url="https://spinykit.com/privacy"><div><b>Privacy policy</b><small>Files stay on this PC. With Cloud check on, only SHA-1 hashes of programs are sent.</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+    </div>
+    <div class="group"><h2>License</h2>
+      <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus/blob/main/LICENSE"><div><b>GNU General Public License v3.0</b><small>You may use, study, share and change Spinykit. Changed versions you share must stay open under the same license.</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+      <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus/blob/main/THIRD_PARTY.md"><div><b>Third-party notices</b><small>ClamAV (GPL-2.0), YARA Forge (GPL-3.0), abuse.ch (CC0), YARA-X (BSD-3-Clause) and other libraries.</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+    </div>
+    <p class="fine">© 2026 Spinykit. Malware signatures by ClamAV, YARA Forge and abuse.ch. Not affiliated with Microsoft.</p>
+  </div>
 </section>
 
 <section class="view page hidden" id="sView">
@@ -448,6 +479,10 @@
   }
 
   function showInfo(info) {
+    if (info.version) $('ver').textContent = $('aVer').textContent = info.version;
+    $('aSigs').textContent = (info.hashes + (info.clam || 0)).toLocaleString();
+    $('aRules').textContent = `${(info.rules + (info.deep || 0)).toLocaleString()}${info.release ? ' · ' + info.release : ''}`;
+    $('aUpd').textContent = info.updated ? new Date(info.updated * 1000).toLocaleString() : 'never';
     countTo($('sigs'), info.hashes + (info.clam || 0));  // known-malware hashes + ClamAV hash/section signatures
     const rules = info.rules + (info.deep || 0);  // YARA Forge + converted ClamAV body rules (manual scans)
     $('rules').textContent = rules ? `+ ${rules.toLocaleString()} rules` : 'no YARA rules yet';
@@ -751,6 +786,7 @@
     $('abuseKey').onchange = e => e.target.value.trim() && setKey(e.target.value.trim());
     $('abuseClear').onclick = () => setKey('');
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
+    for (const a of document.querySelectorAll('[data-url]')) a.onclick = () => api().open_url(a.dataset.url);
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
     if (info.stale) update();                 // signatures older than a day, or never downloaded

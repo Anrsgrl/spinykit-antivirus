@@ -134,6 +134,7 @@ impl App {
         let s = self.settings.lock().unwrap().clone();
         let updated = meta["updated"].as_f64().unwrap_or(0.0);
         json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "hashes": sigs.known.len(), "rules": sigs.rules.as_ref().map_or(0, |r| r.iter().len()),
             "clam": sigs.clam.as_ref().map_or(0, |c| c.len()),
             "deep": if update::has_body_rules(&data_dir()) { meta["clam_body"].as_u64().unwrap_or(0) } else { 0 },
@@ -188,6 +189,14 @@ impl App {
                 .map(|_| json!({"ok": true}))),
             "quarantine_list" => json!(store::list_quarantine(&Self::qdir())),
             "restore" => result(store::restore(&arg(0), &Self::qdir(), &data_dir().join("ignore.json")).map(|p| json!({"ok": true, "path": p}))),
+            "open_url" => {
+                // links on the About page open in the default browser; only web addresses, nothing local
+                let url = arg(0);
+                if url.starts_with("https://") && !url.contains('"') {
+                    let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
+                }
+                Value::Null
+            }
             "reveal" => {
                 use std::os::windows::process::CommandExt;
                 // explorer wants the quotes around the path only, so pass the argument raw
