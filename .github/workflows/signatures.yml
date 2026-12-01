@@ -1,8 +1,8 @@
-# Builds the signature bundle every day and publishes it as the "signatures" release, so the app downloads
+# Builds the signature bundle every 6 hours and publishes it as the "signatures" release, so the app downloads
 # ready rules instead of compiling them (~2 GB RAM, minutes) on every user's PC.
 name: signatures
 on:
-  schedule: [{ cron: "17 3 * * *" }]
+  schedule: [{ cron: "17 */6 * * *" }]
   workflow_dispatch:
 permissions:
   contents: write
