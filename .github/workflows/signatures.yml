@@ -1,0 +1,39 @@
+# Builds the signature bundle every day and publishes it as the "signatures" release, so the app downloads
+# ready rules instead of compiling them (~2 GB RAM, minutes) on every user's PC.
+name: signatures
+on:
+  schedule: [{ cron: "17 3 * * *" }]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: rust }
+      - name: Build
+        run: cargo build --release
+        working-directory: rust
+      - name: Update signatures
+        shell: pwsh
+        env:
+          SPINYKIT_BUILD: "1"
+          SPINYKIT_DATA: ${{ runner.temp }}\sig
+          ABUSE_KEY: ${{ secrets.ABUSE_KEY }}
+        run: |
+          New-Item -ItemType Directory $env:SPINYKIT_DATA -Force | Out-Null
+          # the key adds MalwareBazaar and URLhaus; without it the bundle still has the public lists
+          @{ abuse_key = "$env:ABUSE_KEY" } | ConvertTo-Json | Set-Content "$env:SPINYKIT_DATA\settings.json"
+          $out = & rust\target\release\spinykit.exe --update
+          if ($out) { throw "update failed: $out" }
+          $files = 'hashes.txt','rules.yrx','extended.yrx','extensions.txt','urlhaus.txt','version.json' |
+            ForEach-Object { Join-Path $env:SPINYKIT_DATA $_ } | Where-Object { Test-Path $_ }
+          Compress-Archive $files signatures.zip -Force
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view signatures || gh release create signatures --title "Signatures" --notes "Daily signature bundle for the app." --prerelease
+          gh release upload signatures signatures.zip --clobber

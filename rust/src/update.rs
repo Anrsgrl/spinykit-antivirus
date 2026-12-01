@@ -19,6 +19,10 @@ const YARA_RELEASE: &str = "https://api.github.com/repos/YARAHQ/yara-forge/relea
 const EXTENSIONS_URL: &str = "https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/Browser%20Extensions/browser_extensions_list.csv";
 const CLOUD_URL: &str = "https://hashlookup.circl.lu/bulk/sha1";
 pub const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+/// Built daily by .github/workflows/signatures.yml: hashes, compiled YARA rules, extension and URLhaus lists.
+const BUNDLE_URL: &str = "https://github.com/Anrsgrl/spinykit-antivirus/releases/download/signatures/signatures.zip";
+const BUNDLE_FILES: [&str; 5] = ["hashes.txt", "rules.yrx", "extended.yrx", "extensions.txt", "urlhaus.txt"];
+
 const BUNDLED_HASHES: &str = include_str!("../../hashes.txt");
 
 pub fn fetch(url: &str, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
@@ -150,6 +154,12 @@ fn sha256_tokens(text: &str) -> Vec<String> {
 pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     let e = |x: io::Error| x.to_string();
     std::fs::create_dir_all(dir).map_err(e)?;
+    // a PC without ClamAV's cvdupdate takes the ready bundle (seconds, no 2 GB compile); building it here is the
+    // fallback, and what the GitHub workflow does (SPINYKIT_BUILD)
+    if std::env::var_os("SPINYKIT_BUILD").is_none() && Command::new("cvd").arg("--version").output().is_err()
+        && let Ok(meta) = install_bundle(dir) {
+        return Ok(meta);
+    }
     let mut hashes = std::collections::BTreeSet::from([EICAR.to_string()]);
     for url in HASH_URLS {
         hashes.extend(sha256_tokens(&String::from_utf8_lossy(&fetch(url, None).map_err(e)?)));
@@ -167,9 +177,7 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
             let urls: std::collections::BTreeSet<String> = String::from_utf8_lossy(&csv).lines().filter(|l| !l.starts_with('#'))
                 .filter_map(|l| l.split("\",\"").nth(2)).map(crate::engine::normal_url).collect();
             if urls.len() > 1000 {
-                let _ = std::fs::write(dir.join("urlhaus.txt"), urls.into_iter().collect::<Vec<_>>().join("
-") + "
-");
+                let _ = std::fs::write(dir.join("urlhaus.txt"), urls.into_iter().collect::<Vec<_>>().join("\n") + "\n");
             }
         }
     }
@@ -253,6 +261,40 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
         Err(x) => meta["clam_error"] = json!(x.to_string()), // keep the previous ClamAV index
     }
     write_json(&dir.join("version.json"), &meta).map_err(e)?;
+    Ok(meta)
+}
+
+/// Downloads the daily bundle and swaps its files in, only after the rules in it load.
+fn install_bundle(dir: &Path) -> Result<Value, String> {
+    let zip = fetch(BUNDLE_URL, None).map_err(|x| x.to_string())?;
+    let mut z = zip::ZipArchive::new(io::Cursor::new(zip)).map_err(|x| x.to_string())?;
+    let mut files = vec![];
+    for name in BUNDLE_FILES {
+        let Ok(mut f) = z.by_name(name) else { continue };
+        let mut b = vec![];
+        f.read_to_end(&mut b).map_err(|x| x.to_string())?;
+        files.push((name, b));
+    }
+    let rules = files.iter().find(|(n, _)| *n == "rules.yrx").ok_or("bundle has no rules")?;
+    yara_x::Rules::deserialize(unseal(rules.1.clone())).map_err(|x| format!("bundle rules don't load: {x}"))?;
+    let mut info = String::new();
+    z.by_name("version.json").map_err(|x| x.to_string())?.read_to_string(&mut info).map_err(|x| x.to_string())?;
+    let info: Value = serde_json::from_str(&info).map_err(|x| x.to_string())?;
+    for (name, b) in files {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, b).map_err(|x| x.to_string())?;
+        std::fs::rename(&tmp, dir.join(name)).map_err(|x| x.to_string())?;
+    }
+    let mut meta = read_json(&dir.join("version.json"));
+    if !meta.is_object() {
+        meta = json!({});
+    }
+    for k in ["rules", "hashes", "rules_skipped", "rules_extended"] {
+        meta[k] = info[k].clone();
+    }
+    meta["updated"] = json!(now());
+    meta["files"] = Value::Object(sig_file_hashes(dir));
+    write_json(&dir.join("version.json"), &meta).map_err(|x| x.to_string())?;
     Ok(meta)
 }
 
