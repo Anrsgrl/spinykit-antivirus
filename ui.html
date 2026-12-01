@@ -173,6 +173,9 @@
   .field { display: block; padding: 14px 18px; }
   .field b { display: block; font-weight: 600; } .field small { display: block; color: var(--muted-fg); font-size: 12.5px; }
   .field input { margin-top: 10px; width: 100%; max-width: 420px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: 13px var(--mono); outline: none; }
+  .own summary { cursor: pointer; list-style: none; } .own summary::-webkit-details-marker { display: none; }
+  .own summary b::after { content: " ›"; color: var(--muted-fg); } .own[open] summary b::after { content: " ⌄"; }
+  .own label { display: block; margin-top: 10px; } .own .btn { margin-top: 10px; }
   .field input:focus { border-color: rgb(232 178 104 / .6); box-shadow: 0 0 0 3px rgb(232 178 104 / .15); }
 
   /* toasts */
@@ -292,8 +295,10 @@
       <label class="toggle" id="autoWrap"><div><b>Start with Windows</b><small>Open minimized when you sign in, so real-time watching keeps running.</small></div><input type="checkbox" id="autostart"><span class="switch"></span></label>
     </div>
     <div class="group"><h2>Signatures</h2>
-      <label class="field"><b>abuse.ch Auth-Key</b><small>Optional and free at auth.abuse.ch. Adds MalwareBazaar's newest malware hashes at each update. Stored only on this device.</small>
+      <details class="field own"><summary><b>Use your own abuse.ch key</b><small>Optional. Every update already includes MalwareBazaar's newest malware hashes and URLhaus's malware addresses, prepared by Spinykit.</small></summary>
+        <label><small>With your own free key (auth.abuse.ch), this PC downloads and builds all signatures itself, straight from the sources. Slower, and it needs about 2 GB of RAM during updates. Stored only on this device.</small>
         <input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="not set"></label>
+        <button class="btn ghost" id="abuseClear" type="button" hidden>Remove key and use Spinykit's updates</button></details>
     </div>
   </div>
 </section>
@@ -420,6 +425,7 @@
     $('qCount').textContent = info.quarantined;
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).checked = info[k];
     $('abuseKey').placeholder = info.abuse_key ? 'saved (type to replace)' : 'not set';
+    $('abuseClear').hidden = !info.abuse_key;
     $('autoWrap').style.display = info.windows ? '' : 'none';
     showRealtime(info.realtime);
   }
@@ -679,7 +685,9 @@
     $('qDall').onclick = () => qBulk(qEvery(), 'del');
     ui.notes = loadNotes;
     loadNotes();
-    $('abuseKey').onchange = e => { api().set_abuse_key(e.target.value); e.target.value = ''; e.target.placeholder = 'saved (type to replace)'; };
+    const setKey = v => { api().set_abuse_key(v); $('abuseKey').value = ''; $('abuseKey').placeholder = v ? 'saved (type to replace)' : 'not set'; $('abuseClear').hidden = !v; };
+    $('abuseKey').onchange = e => e.target.value.trim() && setKey(e.target.value.trim());
+    $('abuseClear').onclick = () => setKey('');
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;

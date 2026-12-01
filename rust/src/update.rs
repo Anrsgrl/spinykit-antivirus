@@ -156,7 +156,9 @@ pub fn update_signatures(dir: &Path) -> Result<Value, String> {
     std::fs::create_dir_all(dir).map_err(e)?;
     // a PC without ClamAV's cvdupdate takes the ready bundle (seconds, no 2 GB compile); building it here is the
     // fallback, and what the GitHub workflow does (SPINYKIT_BUILD)
-    if std::env::var_os("SPINYKIT_BUILD").is_none() && Command::new("cvd").arg("--version").output().is_err()
+    // a user's own abuse.ch key means: fetch everything here, straight from the sources, with that key
+    let own_key = read_json(&dir.join("settings.json"))["abuse_key"].as_str().is_some_and(|k| !k.is_empty());
+    if std::env::var_os("SPINYKIT_BUILD").is_none() && !own_key && Command::new("cvd").arg("--version").output().is_err()
         && let Ok(meta) = install_bundle(dir) {
         return Ok(meta);
     }
