@@ -27,8 +27,11 @@ jobs:
           New-Item -ItemType Directory $env:SPINYKIT_DATA -Force | Out-Null
           # the key adds MalwareBazaar and URLhaus; without it the bundle still has the public lists
           @{ abuse_key = "$env:ABUSE_KEY" } | ConvertTo-Json | Set-Content "$env:SPINYKIT_DATA\settings.json"
-          $out = & rust\target\release\spinykit.exe --update
+          # cmd waits for the GUI-subsystem exe and captures its output; PowerShell's & would not wait
+          cmd /c "rust\target\release\spinykit.exe --update > update.txt 2>&1"
+          $out = Get-Content update.txt -Raw
           if ($out) { throw "update failed: $out" }
+          Get-ChildItem $env:SPINYKIT_DATA | Format-Table Name, Length
           $files = 'hashes.txt','rules.yrx','extended.yrx','extensions.txt','urlhaus.txt','version.json' |
             ForEach-Object { Join-Path $env:SPINYKIT_DATA $_ } | Where-Object { Test-Path $_ }
           Compress-Archive $files signatures.zip -Force
