@@ -141,7 +141,7 @@ impl App {
             "release": meta["rules"], "updated": updated, "stale": (now() - updated > 86400.0 || sigs.rules.is_none() || !sigs.changed.is_empty()) && std::env::var_os("SPINY_NO_UPDATE").is_none(), // env: UI tests
             "abuse_key": s["abuse_key"].as_str().is_some_and(|k| !k.is_empty()), // only whether one is set // no rules (deleted, quarantined): fetch again
             "cloud": s["cloud"], "realtime": s["realtime"], "daily": s["daily"], "usb": s["usb"], "weekly": s["weekly"], "autostart": sys::get_autostart("Spinykit"),
-            "windows": true,
+            "windows": true, "welcomed": s["welcomed"].as_bool().unwrap_or(false),
             "due": s["daily"].as_bool().unwrap_or(false) && now() - s["last_quick"].as_f64().unwrap_or(0.0) > 86400.0,
             "weekly_due": s["weekly"].as_bool().unwrap_or(false) && now() - s["last_full"].as_f64().unwrap_or(0.0) > 7.0 * 86400.0,
             "quarantined": store::list_quarantine(&Self::qdir()).len(),
@@ -162,7 +162,7 @@ impl App {
                         self.settings.lock().unwrap()["autostart"] = json!(on); // what the user wants, so a removal is undone
                         self.save();
                     }
-                    n @ ("cloud" | "realtime" | "daily" | "usb" | "weekly") => {
+                    n @ ("cloud" | "realtime" | "daily" | "usb" | "weekly" | "welcomed") => {
                         self.settings.lock().unwrap()[n] = json!(on);
                         self.save();
                     }

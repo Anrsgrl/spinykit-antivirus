@@ -219,6 +219,20 @@
   dialog.ask { margin: auto; width: 380px; padding: 22px; border-radius: 16px; background: var(--card2); color: var(--foreground); border: 1px solid var(--border); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .3s var(--spring); }
   dialog.ask::backdrop { background: rgb(0 0 0 / .55); backdrop-filter: blur(2px); }
   dialog.ask b { display: block; font-size: 16px; font-weight: 700; } dialog.ask p { color: var(--muted-fg); font-size: 13.5px; margin-top: 6px; }
+
+  /* first-run tour: a card that walks through the sidebar, highlighting each tab */
+  .tour { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / .55); backdrop-filter: blur(2px); display: grid; place-items: center; animation: fade .3s; }
+  .tour.step { background: rgb(0 0 0 / .25); backdrop-filter: none; place-items: end center; padding-bottom: 28px; padding-left: 228px; }
+  .tcard { width: 420px; padding: 24px; border-radius: 18px; background: var(--card2); border: 1px solid var(--border); box-shadow: 0 25px 50px -12px rgb(0 0 0 / .7); animation: toastIn .4s var(--spring); text-align: center; }
+  .tour.step .tcard { text-align: left; }
+  .tcard img { width: 96px; margin: -4px auto 10px; display: block; } .tour.step .tcard img { display: none; }
+  .tcard small { font: 600 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--primary); }
+  .tcard b { display: block; font-size: 19px; font-weight: 700; margin-top: 4px; } .tcard p { color: var(--muted-fg); font-size: 13.5px; margin-top: 8px; line-height: 1.55; }
+  .tcard .row { display: flex; align-items: center; gap: 8px; margin-top: 20px; } .tcard .dots { flex: 1; display: flex; gap: 6px; }
+  .tour:not(.step) .tcard .dots { justify-content: center; flex: none; } .tour:not(.step) .tcard .row { justify-content: center; flex-wrap: wrap; }
+  .tcard .dots i { width: 6px; height: 6px; border-radius: 99px; background: var(--border); transition: .25s; } .tcard .dots i.on { width: 18px; background: var(--primary); }
+  .tour-hl { position: relative; z-index: 21; box-shadow: 0 0 0 2px var(--primary), 0 0 24px rgb(232 178 104 / .35); border-radius: 10px; }
+  @keyframes fade { from { opacity: 0; } }
   dialog.ask .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   @keyframes dropIn { from { opacity: 0; transform: translateY(-24px) scale(.97); } }
 
@@ -322,6 +336,7 @@
       <div class="kv"><span>Last update</span><b id="aUpd">–</b></div>
     </div>
     <div class="group"><h2>Links</h2>
+      <a class="toggle link" id="tourAgain"><div><b>Take the tour</b><small>A quick walk through the app</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></a>
       <a class="toggle link" data-url="https://spinykit.com"><div><b>Website</b><small>spinykit.com</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
       <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus"><div><b>Source code</b><small>github.com/spinykit/spinykit-antivirus</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
       <a class="toggle link" data-url="https://github.com/spinykit/spinykit-antivirus/releases"><div><b>Releases</b><small>Download the latest installer</small></div><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
@@ -367,6 +382,7 @@
 
 <div class="toasts" id="toasts"></div>
 <div class="summary" id="summary"></div>
+<div class="tour" id="tour" hidden><div class="tcard"><img src="assets/mascot.svg" alt=""><small></small><b></b><p></p><div class="row"><div class="dots"></div><button class="btn ghost" id="tSkip">Skip</button><button class="btn" id="tNext">Next</button></div></div></div>
 <dialog class="ask" id="ask"><form method="dialog"><b></b><p></p><div class="row"><button class="btn ghost" value="">Cancel</button><button class="btn danger" value="ok"></button></div></form></dialog>
 <template id="qtpl">
   <div class="qitem qsel">
@@ -479,6 +495,7 @@
   }
 
   function showInfo(info) {
+    if (!info.welcomed && $('tour').hidden && !showInfo.toured) { showInfo.toured = true; setTimeout(tour, 600); }
     if (info.version) $('ver').textContent = $('aVer').textContent = info.version;
     $('aSigs').textContent = (info.hashes + (info.clam || 0)).toLocaleString();
     $('aRules').textContent = `${(info.rules + (info.deep || 0)).toLocaleString()}${info.release ? ' · ' + info.release : ''}`;
@@ -601,6 +618,40 @@
   }
 
   // in-app confirm; resolves true when the user presses the action button
+
+  const TOUR = [
+    [null, 'Welcome', 'Hi, I'm Puff', 'Spinykit keeps malware off your PC. Everything is checked here on your computer and nothing is uploaded. Let me show you around, it takes 30 seconds.'],
+    ['scanView', 'Scan', 'Check your PC any time', 'Quick scan looks where malware usually hides: running programs, startup, Downloads and Desktop. Full scan checks every file. You can also pick a folder.'],
+    ['qView', 'Quarantine', 'Threats are locked away', 'Anything dangerous goes here, where it can't run. Restore it if you trust it, or delete it for good.'],
+    ['nView', 'Detections', 'What protection caught', 'Real-time protection watches new files and programs. Anything it blocks or finds suspicious shows up here.'],
+    ['iView', 'Notifications', 'Finished scans', 'Summaries of quick, full and scheduled scans land here.'],
+    ['sView', 'Settings', 'Set it and forget it', 'Real-time protection, daily scans and signature updates are on by default. Signatures update by themselves every day.'],
+    [null, 'All set', 'You're protected', 'Spinykit keeps running in the tray when you close the window. Run a quick scan now to see it work.'],
+  ];
+  function tour() {
+    const t = $('tour'), card = t.querySelector('.tcard');
+    let i = 0;
+    const show = () => {
+      const [view, tag, title, text] = TOUR[i];
+      document.querySelectorAll('.tour-hl').forEach(e => e.classList.remove('tour-hl'));
+      if (view) { const a = document.querySelector(`[data-view="${view}"]`); a.click(); a.classList.add('tour-hl'); }
+      t.classList.toggle('step', !!view);
+      card.querySelector('small').textContent = tag; card.querySelector('b').textContent = title; card.querySelector('p').textContent = text;
+      card.querySelector('.dots').innerHTML = TOUR.map((_, k) => `<i class="${k === i ? 'on' : ''}"></i>`).join('');
+      $('tNext').textContent = i === 0 ? 'Show me around' : i === TOUR.length - 1 ? 'Run a quick scan' : 'Next';
+      $('tSkip').textContent = i === 0 ? 'Skip' : i === TOUR.length - 1 ? 'Later' : 'Skip tour';
+      card.style.animation = 'none'; card.offsetWidth; card.style.animation = '';
+    };
+    const end = scan => {
+      t.hidden = true; document.querySelectorAll('.tour-hl').forEach(e => e.classList.remove('tour-hl'));
+      api().set_option('welcomed', true);
+      document.querySelector('[data-view="scanView"]').click();
+      if (scan) $('quick').click();
+    };
+    $('tNext').onclick = () => i === TOUR.length - 1 ? end(true) : (i++, show());
+    $('tSkip').onclick = () => end(false);
+    t.hidden = false; show();
+  }
   function ask(title, msg, ok) {
     const d = $('ask');
     d.querySelector('b').textContent = title;
@@ -787,6 +838,7 @@
     $('abuseClear').onclick = () => setKey('');
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
     for (const a of document.querySelectorAll('[data-url]')) a.onclick = () => api().open_url(a.dataset.url);
+    $('tourAgain').onclick = tour;
     for (const a of document.querySelectorAll('nav a[data-view]')) a.onclick = () => show(a.dataset.view);
     for (const id of ['quick', 'full', 'custom']) $(id).disabled = false;
     if (info.stale) update();                 // signatures older than a day, or never downloaded
