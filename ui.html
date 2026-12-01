@@ -173,9 +173,18 @@
   .field { display: block; padding: 14px 18px; }
   .field b { display: block; font-weight: 600; } .field small { display: block; color: var(--muted-fg); font-size: 12.5px; }
   .field input { margin-top: 10px; width: 100%; max-width: 420px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: 13px var(--mono); outline: none; }
-  .own summary { cursor: pointer; list-style: none; } .own summary::-webkit-details-marker { display: none; }
-  .own summary b::after { content: " ›"; color: var(--muted-fg); } .own[open] summary b::after { content: " ⌄"; }
-  .own label { display: block; margin-top: 10px; } .own .btn { margin-top: 10px; }
+  .own summary { list-style: none; border-top: 1px solid var(--border); } .own summary::-webkit-details-marker { display: none; }
+  [hidden] { display: none !important; }
+  .chev { width: 18px; height: 18px; color: var(--muted-fg); transition: transform .25s var(--spring); flex: none; }
+  .own[open] .chev { transform: rotate(90deg); }
+  .ownBody { padding: 0 18px 16px; display: grid; gap: 12px; }
+  .ownBody p { color: var(--muted-fg); font-size: 12.5px; max-width: 62ch; }
+  .keyRow { display: flex; gap: 8px; flex-wrap: wrap; }
+  .keyRow input { flex: 1; min-width: 220px; max-width: 420px; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: 13px var(--mono); outline: none; }
+  .keyRow input:focus { border-color: rgb(232 178 104 / .6); box-shadow: 0 0 0 3px rgb(232 178 104 / .15); }
+  .src { cursor: default; } .src:hover { background: none; }
+  .pill { flex: none; font: 600 10.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 4px 9px; border-radius: 99px; color: var(--mint); background: color-mix(in oklab, var(--mint) 14%, transparent); }
+  .pill.off { color: var(--muted-fg); background: color-mix(in oklab, var(--muted-fg) 14%, transparent); }
   .field input:focus { border-color: rgb(232 178 104 / .6); box-shadow: 0 0 0 3px rgb(232 178 104 / .15); }
 
   /* toasts */
@@ -295,10 +304,16 @@
       <label class="toggle" id="autoWrap"><div><b>Start with Windows</b><small>Open minimized when you sign in, so real-time watching keeps running.</small></div><input type="checkbox" id="autostart"><span class="switch"></span></label>
     </div>
     <div class="group"><h2>Signatures</h2>
-      <details class="field own"><summary><b>Use your own abuse.ch key</b><small>Optional. Every update already includes MalwareBazaar's newest malware hashes and URLhaus's malware addresses, prepared by Spinykit.</small></summary>
-        <label><small>With your own free key (auth.abuse.ch), this PC downloads and builds all signatures itself, straight from the sources. Slower, and it needs about 2 GB of RAM during updates. Stored only on this device.</small>
-        <input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="not set"></label>
-        <button class="btn ghost" id="abuseClear" type="button" hidden>Remove key and use Spinykit's updates</button></details>
+      <div class="toggle src"><div><b>Daily signature updates</b><small>Malware hashes, YARA rules, and the newest MalwareBazaar samples and URLhaus addresses, prepared by Spinykit every day. Nothing to set up.</small></div><span class="pill" id="srcPill">Active</span></div>
+      <details class="own">
+        <summary class="toggle"><div><b>Use your own abuse.ch key</b><small>Advanced. Build signatures on this PC, straight from abuse.ch.</small></div>
+          <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
+        <div class="ownBody">
+          <p>With your own free key from auth.abuse.ch, updates skip Spinykit's daily bundle and this PC downloads and compiles everything itself. Slower, and it needs about 2 GB of RAM while updating. The key stays on this device.</p>
+          <div class="keyRow"><input type="password" id="abuseKey" autocomplete="off" spellcheck="false" placeholder="Paste key and press Enter" aria-label="abuse.ch Auth-Key">
+            <button class="btn ghost" id="abuseClear" type="button" hidden>Remove key</button></div>
+        </div>
+      </details>
     </div>
   </div>
 </section>
@@ -426,8 +441,15 @@
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).checked = info[k];
     $('abuseKey').placeholder = info.abuse_key ? 'saved (type to replace)' : 'not set';
     $('abuseClear').hidden = !info.abuse_key;
+    showSource(!!info.abuse_key);
     $('autoWrap').style.display = info.windows ? '' : 'none';
     showRealtime(info.realtime);
+  }
+
+  // own key: this PC builds the signatures, Spinykit's daily bundle is not used
+  function showSource(own) {
+    $('srcPill').textContent = own ? 'Not used' : 'Active';
+    $('srcPill').classList.toggle('off', own);
   }
 
   function showRealtime(on) {
@@ -685,7 +707,7 @@
     $('qDall').onclick = () => qBulk(qEvery(), 'del');
     ui.notes = loadNotes;
     loadNotes();
-    const setKey = v => { api().set_abuse_key(v); $('abuseKey').value = ''; $('abuseKey').placeholder = v ? 'saved (type to replace)' : 'not set'; $('abuseClear').hidden = !v; };
+    const setKey = v => { api().set_abuse_key(v); $('abuseKey').value = ''; $('abuseKey').placeholder = v ? 'saved (type to replace)' : 'not set'; $('abuseClear').hidden = !v; showSource(!!v); };
     $('abuseKey').onchange = e => e.target.value.trim() && setKey(e.target.value.trim());
     $('abuseClear').onclick = () => setKey('');
     for (const k of ['cloud', 'realtime', 'daily', 'weekly', 'usb', 'autostart']) $(k).onchange = e => { api().set_option(k, e.target.checked); if (k === 'realtime') showRealtime(e.target.checked); };
