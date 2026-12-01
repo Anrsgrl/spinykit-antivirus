@@ -20,7 +20,7 @@ const EXTENSIONS_URL: &str = "https://raw.githubusercontent.com/mthcht/awesome-l
 const CLOUD_URL: &str = "https://hashlookup.circl.lu/bulk/sha1";
 pub const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 /// Built daily by .github/workflows/signatures.yml: hashes, compiled YARA rules, extension and URLhaus lists.
-const BUNDLE_URL: &str = "https://github.com/Anrsgrl/spinykit-antivirus/releases/download/signatures/signatures.zip";
+const BUNDLE_URL: &str = "https://github.com/spinykit/spinykit-antivirus/releases/download/signatures/signatures.zip";
 const BUNDLE_FILES: [&str; 5] = ["hashes.txt", "rules.yrx", "extended.yrx", "extensions.txt", "urlhaus.txt"];
 
 const BUNDLED_HASHES: &str = include_str!("../../hashes.txt");
