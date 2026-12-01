@@ -1,0 +1,27 @@
+# Builds the installer. A tag like v0.5.0 publishes it as a release; a manual run keeps it as a workflow artifact.
+name: release
+on:
+  push: { tags: ["v*"] }
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: rust }
+      - run: cargo build --release
+        working-directory: rust
+      - name: Installer
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.5.0" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\spinykit.iss "/DVersion=$v"
+      - uses: actions/upload-artifact@v4
+        with: { name: installer, path: dist/*.exe }
+      - if: github.ref_type == 'tag'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create ${{ github.ref_name }} dist/*.exe --title "Spinykit Antivirus ${{ github.ref_name }}" --generate-notes
